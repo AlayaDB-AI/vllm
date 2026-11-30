@@ -79,6 +79,8 @@ def fused_sigmoid_gating_delta_rule_update_kernel(
     cu_seqlens,
     ssm_state_indices,
     num_accepted_tokens,
+    prefix_plan,
+    num_slots,
     scale,
     N: tl.int64,  # num of sequences
     T: tl.int64,  # num of tokens
@@ -156,14 +158,30 @@ def fused_sigmoid_gating_delta_rule_update_kernel(
     b_h = tl.zeros([BV, BK], dtype=tl.float32)
     if DEFER_SPEC_STATE:
         state_idx = tl.load(ssm_state_indices + i_n * stride_indices_seq).to(tl.int64)
-        if state_idx <= 0:
-            return
-        p_h0 = h0 + state_idx * stride_init_state_token
-        p_h0 = p_h0 + i_hv * V * K + o_v[:, None] * K + o_k[None, :]
-        b_h += tl.load(p_h0, mask=mask_h, other=0).to(tl.float32)
         stash_idx = tl.load(
             ssm_state_indices + i_n * stride_indices_seq + stride_indices_tok
         ).to(tl.int64)
+        source = state_idx
+        defer_row = True
+        num_replay = tl.load(num_accepted_tokens + i_n).to(tl.int32) - 1
+        if prefix_plan is not None:
+            plan = prefix_plan + i_n * 6
+            base = tl.load(plan).to(tl.int64)
+            defer_row = base > 0
+            state_idx = tl.where(defer_row, base, state_idx)
+            stash_idx = tl.load(plan + 1).to(tl.int64)
+            source = tl.load(plan + 2).to(tl.int64)
+            num_replay = tl.load(plan + 3)
+            offset = tl.load(plan + 4)
+            target = tl.load(plan + 5).to(tl.int64)
+        if source <= 0 or source >= num_slots or state_idx <= 0 or state_idx >= num_slots:
+            return
+        if defer_row and (stash_idx <= 0 or stash_idx >= num_slots or stash_idx == state_idx):
+            return
+        h_offset = i_hv * V * K + o_v[:, None] * K + o_k[None, :]
+        p_h0 = h0 + state_idx * stride_init_state_token + h_offset
+        p_source = h0 + source * stride_init_state_token + h_offset
+        b_h += tl.load(p_source, mask=mask_h, other=0).to(tl.float32)
         # Each program records its own copy of k, so programs never share a
         # record and replay reads only what this program wrote.
         p_stash = (
@@ -172,7 +190,6 @@ def fused_sigmoid_gating_delta_rule_update_kernel(
             + (i_hv * tl.num_programs(1) + i_v) * STASH_W
         )
         stash_stride = HV * tl.num_programs(1) * STASH_W
-        num_replay = tl.load(num_accepted_tokens + i_n).to(tl.int32) - 1
         for i_r in range(0, num_replay):
             p_r = p_stash + i_r * stash_stride
             b_h = _gated_delta_rule_step(
@@ -218,7 +235,7 @@ def fused_sigmoid_gating_delta_rule_update_kernel(
         b_b = tl.load(p_b).to(tl.float32)
         b_a = tl.load(p_a).to(tl.float32)
         if DEFER_SPEC_STATE:
-            if i_t > 0:
+            if defer_row and i_t > 0:
                 p_r = p_stash + (i_t - 1) * stash_stride
                 tl.store(p_r + o_k, b_k.to(p_r.dtype.element_ty), mask=mask_k)
                 tl.store(p_r + BK + o_r, b_v.to(p_r.dtype.element_ty), mask=mask_v)
@@ -248,8 +265,20 @@ def fused_sigmoid_gating_delta_rule_update_kernel(
 
         # keep the states for multi-query tokens
         if DEFER_SPEC_STATE:
-            if i_t == 0:
-                tl.store(p_h0, b_h.to(p_h0.dtype.element_ty), mask=mask_h)
+            if defer_row:
+                if i_t == 0:
+                    tl.store(p_h0, b_h.to(p_h0.dtype.element_ty), mask=mask_h)
+                if prefix_plan is not None:
+                    if (i_t + 1 == offset and 0 < target and target < num_slots
+                            and target != state_idx and target != stash_idx):
+                        tl.store(h0 + target * stride_init_state_token + h_offset,
+                                 b_h, mask=mask_h)
+            else:
+                dest = tl.load(ssm_state_indices + i_n * stride_indices_seq
+                               + i_t * stride_indices_tok).to(tl.int64)
+                if dest > 0 and dest < num_slots:
+                    tl.store(h0 + dest * stride_init_state_token + h_offset,
+                             b_h, mask=mask_h)
         elif INPLACE_FINAL_STATE:
             # Load state index and check for invalid entries
             final_state_idx = tl.load(
@@ -294,6 +323,7 @@ def fused_sigmoid_gating_delta_rule_update(
     is_kda: bool = False,
     beta_scale: float = 1.0,
     defer_spec_state: bool = False,
+    prefix_plan: torch.Tensor | None = None,
 ):
     """
     Fused triton implementation of sigmoid gating delta rule update.
@@ -314,6 +344,10 @@ def fused_sigmoid_gating_delta_rule_update(
     # the serial token loop and gains from more, smaller programs. BV fixes the
     # record layout, so it must not change between steps; num_warps may, and a
     # single sequence is too few programs for one warp each.
+    if prefix_plan is not None:
+        assert prefix_plan.shape == (N, 6) and prefix_plan.is_contiguous()
+        assert prefix_plan.dtype == torch.int32 and prefix_plan.device == q.device
+        defer_spec_state = True
     BK = triton.next_power_of_2(K)
     BV = min(triton.next_power_of_2(V), 16 if defer_spec_state else 32)
     NK, NV = triton.cdiv(K, BK), triton.cdiv(V, BV)
@@ -357,6 +391,7 @@ def fused_sigmoid_gating_delta_rule_update(
             and ssm_state_indices.ndim == 2
         )
         max_query_len = ssm_state_indices.size(1)
+        assert max_query_len >= 2
         # Replay matches the per-token states exactly only if the state is
         # never rounded between tokens.
         assert initial_state.dtype == torch.float32
@@ -381,6 +416,8 @@ def fused_sigmoid_gating_delta_rule_update(
         cu_seqlens=cu_seqlens,
         ssm_state_indices=ssm_state_indices,
         num_accepted_tokens=num_accepted_tokens,
+        prefix_plan=prefix_plan,
+        num_slots=initial_state.shape[0] if initial_state is not None else 0,
         scale=scale,
         N=N,
         T=T,

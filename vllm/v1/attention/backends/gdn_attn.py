@@ -137,6 +137,9 @@ class GDNAttentionMetadata:
     non_spec_token_indx: torch.Tensor | None = None
 
     num_accepted_tokens: torch.Tensor | None = None  # shape: [batch,]
+    # Eager MRv2 spec rows: private base, stash, source, replay count,
+    # one-based checkpoint offset, and private candidate page.
+    deferred_prefix_plan: torch.Tensor | None = None
     uniform_spec_sequence_length: int | None = None  # None for ragged batches
 
     # ReplaySSM standard decode: per-row ring cursor and flush flag. The first
@@ -161,6 +164,38 @@ class GDNAttentionMetadata:
     nums_dict: dict | None = None
     batch_ptr: torch.Tensor | None = None
     token_chunk_offset_ptr: torch.Tensor | None = None
+
+
+def build_deferred_prefix_plan(
+    private: torch.Tensor,
+    continuing: torch.Tensor,
+    previous_accepted: torch.Tensor,
+    aligned_slots: torch.Tensor,
+    conv_accepted: torch.Tensor,
+    seq_lens: torch.Tensor,
+    query_lens: torch.Tensor,
+    table: torch.Tensor,
+    rows: torch.Tensor,
+    block_size: int,
+) -> torch.Tensor:
+    """Build one six-int descriptor per real spec row, in kernel order."""
+    start = seq_lens - query_lens
+    offset = block_size - start.remainder(block_size)
+    crosses = (offset <= query_lens) & (private[:, 0] > 0)
+    del table, rows
+    canonical = aligned_slots.gather(1, (conv_accepted.long() - 1)[:, None])[:, 0]
+    # The runner copies the first private live state from the canonical page
+    # before this plan is built. Both a new private row and a continuing row
+    # must therefore read slot 0. The canonical fallback only serves masked
+    # rows that do not own a private page.
+    source = torch.where(private[:, 0] > 0, private[:, 0], canonical)
+    replay = torch.where(continuing, previous_accepted - 1, 0)
+    return torch.stack(
+        (private[:, 0], private[:, 1], source, replay,
+         torch.where(crosses, offset, 0),
+         torch.where(crosses, private[:, 2], 0)),
+        dim=1,
+    ).to(torch.int32)
 
 
 class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]):

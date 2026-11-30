@@ -1382,9 +1382,12 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         ):
             req_index = self.req_states.req_id_to_index[req_id]
             num_computed_tokens_np[req_index] = num_computed_tokens
+            candidates = reqs.gdn_candidate_updates.get(req_id)
+            if candidates:
+                self.model_state.update_gdn_candidates(req_index, candidates)
             if req_new_block_ids is not None:
                 self.block_tables.append_block_ids(
-                    req_index, req_new_block_ids, overwrite=False
+                    req_index, req_new_block_ids, overwrite=bool(candidates)
                 )
 
         # Update CPU num_computed_prefill_tokens.

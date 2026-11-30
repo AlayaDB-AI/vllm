@@ -411,6 +411,47 @@ def test_causal_conv1d_update_ragged_varlen(
         assert torch.equal(state[entry], ref_state[entry])
 
 
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="CUDA GDN prefix cache")
+@pytest.mark.parametrize("dim_first", [True, False])
+def test_spec_conv_checkpoint_window(dim_first):
+    width, dim = 4, 8
+    # Include an interior boundary with an outstanding accepted-token offset.
+    lengths = [4, 4, 3, 1]
+    offsets = [1, 2, 3, 0]
+    accepted = [1, 3, 2, 1]
+    n = len(lengths)
+    state = torch.arange((2 * n + 1) * dim * 6, device=DEVICE).float()
+    if dim_first:
+        state = state.reshape(-1, dim, 6)
+    else:
+        state = state.reshape(-1, 6, dim).transpose(1, 2)
+    x = -torch.arange(sum(lengths) * dim, device=DEVICE).float().view(-1, dim)
+    expected = []
+    for row, inputs in enumerate(x.split(lengths)):
+        history = state[row + 1, :, accepted[row] - 1 : accepted[row] + width - 2]
+        window = torch.cat((history, inputs[: offsets[row]].T), dim=1)
+        expected.append(window[:, -(width - 1) :])
+    old_candidates = state[n + 1 :].clone()
+    live = torch.arange(1, n + 1, device=DEVICE, dtype=torch.int32)
+    causal_conv1d_update(
+        x,
+        state,
+        torch.ones(dim, width, device=DEVICE),
+        conv_state_indices=live,
+        num_accepted_tokens=torch.tensor(accepted, device=DEVICE, dtype=torch.int32),
+        checkpoint_state_indices=live + n,
+        checkpoint_offsets=torch.tensor(offsets, device=DEVICE, dtype=torch.int32),
+        query_start_loc=torch.tensor([0, *lengths], device=DEVICE).cumsum(0).int(),
+        max_query_len=max(lengths),
+    )
+    for row, offset in enumerate(offsets):
+        candidate = state[n + 1 + row]
+        if offset:
+            assert torch.equal(candidate[:, : width - 1], expected[row])
+        else:
+            assert torch.equal(candidate, old_candidates[row])
+
+
 def _create_ragged_varlen_inputs(
     q_lens_cfg, dim, width, has_bias, silu_activation, itype
 ):

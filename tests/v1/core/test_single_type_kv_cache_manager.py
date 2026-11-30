@@ -104,6 +104,61 @@ def test_mamba_speculative_block_relocation_requires_exclusive_ownership():
         manager._relocate_speculative_block([pinned_block], 0)
 
 
+def test_mamba_deferred_candidate_commit_keeps_private_pages_owned():
+    spec = MambaManager.layer_config(
+        MambaSpec(block_size=4, shapes=((1, 1),), dtypes=(torch.float32,)),
+        enable_prefix_caching=True,
+        deferred_prefix=True,
+    )
+    pool = BlockPool(num_gpu_blocks=12, enable_caching=True, hash_block_size=4)
+    initial_free_blocks = pool.get_num_free_blocks()
+    manager = MambaManager(
+        new_kv_cache_group(["layer"], spec),
+        block_pool=pool,
+        enable_caching=True,
+        kv_cache_group_id=0,
+        scheduler_block_size=4,
+    )
+
+    request_id = "deferred"
+    estimate = manager.get_num_blocks_to_allocate(
+        request_id,
+        num_tokens=8,
+        new_computed_blocks=[],
+        total_computed_tokens=0,
+        num_local_computed_tokens=0,
+        num_tokens_main_model=8,
+    )
+    manager.allocate_new_blocks(request_id, num_tokens=8, num_tokens_main_model=8)
+    assert estimate == 4
+    private = manager.private_state_blocks[request_id]
+    old = manager.req_to_blocks[request_id][1]
+    candidate = private[2]
+
+    manager.prepare_gdn_checkpoint(request_id, start=4, end=8)
+    manager.settle_gdn_checkpoint(request_id, computed=7)
+
+    # The boundary has not entered the accepted prefix yet, so the candidate
+    # remains private and the shared/request block is unchanged.
+    assert manager.req_to_blocks[request_id][1] is old
+    assert private[2] is candidate
+    assert manager.take_gdn_candidate_update(request_id) is None
+
+    manager.prepare_gdn_checkpoint(request_id, start=4, end=8)
+    manager.settle_gdn_checkpoint(request_id, computed=8)
+
+    assert manager.req_to_blocks[request_id][1] is candidate
+    assert private[2] is not candidate
+    assert manager.take_gdn_candidate_update(request_id) == private[2].block_id
+    assert manager.take_gdn_candidate_update(request_id) is None
+    # The allocator may immediately reuse the released block as the next
+    # private candidate, so its reference count can be one again here.
+    assert old is not manager.req_to_blocks[request_id][1]
+
+    manager.free(request_id)
+    assert pool.get_num_free_blocks() == initial_free_blocks
+
+
 def test_mamba_retirement_crosses_null_gaps():
     spec = MambaManager.layer_config(
         MambaSpec(block_size=4, shapes=((1, 1),), dtypes=(torch.float32,)),

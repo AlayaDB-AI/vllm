@@ -13,6 +13,7 @@ from safetensors.torch import save_file
 from tests.models.utils import check_logprobs_close
 from tests.utils import single_gpu_only
 from vllm import SamplingParams, TokensPrompt
+from vllm.config import CompilationConfig, CompilationMode, CUDAGraphMode
 from vllm.model_executor.model_loader.weight_utils import download_weights_from_hf
 from vllm.platforms import current_platform
 from vllm.v1.metrics.reader import Vector
@@ -294,6 +295,109 @@ def test_qwen3_5_mtp_prefix_cache_reuses_last_safe_block(
             name_1="warm_mtp",
             always_check_logprobs=True,
         )
+
+
+def _gdn_checkpoint_boundary(worker, deferred: bool) -> int:
+    from vllm.v1.core.kv_cache_utils import is_mamba_group
+
+    groups = [
+        group
+        for group in worker.model_runner.kv_cache_config.kv_cache_groups
+        if is_mamba_group(group)
+    ]
+    layers = worker.vllm_config.compilation_config.static_forward_context
+    for group in groups:
+        assert group.manager_config.params.deferred_prefix == deferred
+        for name in group.layer_names:
+            assert layers[name].defer_gdn_spec_state == deferred
+    (boundary,) = {group.block_size for group in groups}
+    return boundary
+
+
+@pytest.mark.parametrize("backend", ["cuda", "triton"])
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="Deferred GDN requires CUDA")
+@pytest.mark.usefixtures("enable_pickle")
+@single_gpu_only
+def test_deferred_gdn_decode_checkpoint_branch(monkeypatch, vllm_runner, backend):
+    """A second request resumes a checkpoint created during speculative decode."""
+    monkeypatch.setenv("VLLM_GDN_DECODE_KERNEL", backend)
+    outputs = []
+    branch_prompts = []
+    # Both runs execute eagerly. Turning off enforce_eager with compilation
+    # and graphs explicitly disabled selects the per-token GDN reference.
+    for deferred in (False, True):
+        with vllm_runner(
+            "Qwen/Qwen3.5-0.8B-Base",
+            dtype="bfloat16",
+            mamba_ssm_cache_dtype="float32",
+            enable_prefix_caching=True,
+            prefix_cache_retention_interval=None,
+            enable_chunked_prefill=True,
+            block_size=None,
+            max_model_len=8192,
+            kv_cache_memory_bytes=1 << 30,
+            max_num_seqs=1,
+            disable_log_stats=False,
+            enforce_eager=deferred,
+            compilation_config=CompilationConfig(
+                mode=CompilationMode.NONE, cudagraph_mode=CUDAGraphMode.NONE
+            ),
+            async_scheduling=False,
+            attention_backend="TRITON_ATTN",
+            limit_mm_per_prompt={"image": 0, "video": 0},
+            speculative_config={
+                "method": "mtp",
+                "num_speculative_tokens": 3,
+                "rejection_sample_method": "synthetic",
+                "synthetic_acceptance_rates": [1.0, 0.0, 0.0],
+            },
+        ) as runner:
+            (boundary,) = runner.collective_rpc(
+                _gdn_checkpoint_boundary, args=(deferred,)
+            )
+            llm = runner.llm
+            # Begin four tokens short. A four-input verification can cross
+            # the boundary before its two accepted inputs reach it.
+            producer_ids = list(range(100, 100 + boundary - 4))
+            producer = llm.generate(
+                [TokensPrompt(prompt_token_ids=producer_ids)],
+                SamplingParams(temperature=0, ignore_eos=True, max_tokens=16),
+            )[0]
+            assert producer.num_cached_tokens == 0
+            accepted = get_spec_decode_metric_value(
+                llm.get_metrics(), "vllm:spec_decode_num_accepted_tokens"
+            )
+            assert accepted > 0
+            history = producer_ids + list(producer.outputs[0].token_ids)
+            # MTP can include the next token in the block hash. Preserve that
+            # lookahead when branching while sharing exactly one cached block.
+            fork = boundary + llm.llm_engine.vllm_config.num_hash_lookahead_tokens
+            assert len(history) > fork + 4
+            branch_ids = history[:fork] + [101 if history[fork] == 100 else 100]
+            branch_prompts.append(branch_ids)
+            branch = llm.generate(
+                [TokensPrompt(prompt_token_ids=branch_ids)],
+                SamplingParams(
+                    temperature=0, ignore_eos=True, max_tokens=8, logprobs=5
+                ),
+            )[0]
+            assert branch.num_cached_tokens == boundary
+            completion = branch.outputs[0]
+            assert len(completion.token_ids) == 8
+            outputs.append(
+                (list(completion.token_ids), completion.text, completion.logprobs)
+            )
+
+    reference, candidate = outputs
+    assert branch_prompts[0] == branch_prompts[1]
+    assert candidate[0] == reference[0]
+    check_logprobs_close(
+        outputs_0_lst=[reference],
+        outputs_1_lst=[candidate],
+        name_0="per-token checkpoint",
+        name_1="deferred checkpoint",
+        always_check_logprobs=True,
+    )
 
 
 @single_gpu_only

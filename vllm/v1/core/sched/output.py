@@ -53,6 +53,7 @@ class NewRequestData:
     prompt_is_token_ids: list[bool] | None = None
     # DeepSeek-V4.1 only: SWA bounded replay; see Request.replay_start.
     replay_start: int = 0
+    gdn_private_slots: dict[int, tuple[int, int, int]] | None = None
 
     @classmethod
     def from_request(
@@ -145,6 +146,9 @@ class CachedRequestData:
     new_block_ids: list[tuple[list[int], ...] | None]
     num_computed_tokens: list[int]
     num_output_tokens: list[int]
+    # After publication, these requests receive full block tables in
+    # new_block_ids and a replacement private candidate ID per changed group.
+    gdn_candidate_updates: dict[str, dict[int, int]] = field(default_factory=dict)
 
     # Version of dataclass repr with token IDs obfuscated.
     def anon_repr(self) -> str:

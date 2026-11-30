@@ -534,6 +534,7 @@ def _gdn_mtp_step(
     output_gate: torch.Tensor,
     norm_weight: torch.Tensor,
     num_k_heads: int,
+    prefix_plan: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """One spec-decode step through the fused CUDA op, or through the Triton
     spec decode kernel plus the gated RMSNorm, as the layer runs mixed batches."""
@@ -555,6 +556,7 @@ def _gdn_mtp_step(
             scale=scale,
             norm_eps=eps,
             defer_spec_state=defer,
+            prefix_plan=prefix_plan,
         )
     num_tokens = mixed_qkv.size(0)
     num_v_heads = state.size(1)
@@ -577,6 +579,7 @@ def _gdn_mtp_step(
         scale=scale,
         use_qk_l2norm_in_kernel=True,
         defer_spec_state=defer,
+        prefix_plan=prefix_plan,
     )
     return rmsnorm_fn(
         raw.squeeze(0),
@@ -695,3 +698,68 @@ def test_fused_gdn_decode_post_conv_mtp_defer_spec_state_cross_kernel(
             f"step {step} ({impl}) relative L2 {relative.item():.3g} vs per-token CUDA"
         )
         impl = other[impl]
+
+
+@pytest.mark.parametrize("first,second", [
+    ("cuda", "cuda"), ("cuda", "triton"), ("triton", "cuda"), ("triton", "triton")
+])
+@pytest.mark.parametrize("num_reqs", [1, 16])
+@torch.inference_mode()
+def test_deferred_prefix_checkpoint(first, second, num_reqs):
+    if "cuda" in (first, second):
+        _skip_without_fused_mtp_op()
+    torch.manual_seed(143)
+    fixed, reference = _gdn_mtp_setup(num_reqs, 3)
+    positions = fixed["state_indices"]
+    next_slots = torch.arange(len(reference), len(reference) + num_reqs * 3,
+                              device="cuda", dtype=torch.int32).view(num_reqs, 3)
+    base, stash, checkpoint = next_slots.unbind(1)
+    state = torch.cat((reference.clone(), reference.new_full(
+        (num_reqs * 3, *reference.shape[1:]), float("nan")
+    )))
+    # Row permutations exercise first, interior, last and absent boundaries.
+    rows = torch.arange(num_reqs, dtype=torch.int32, device="cuda")
+    offsets = (rows + 2) % 5
+    accepted = rows % 4 + 1
+    source = positions[:, 0]
+    before = state[0].clone()
+    for step, impl in enumerate((first, second)):
+        length = 4 if step == 0 else 1
+        inputs = next(_gdn_mtp_steps(num_reqs * length, 0, 1))
+        inputs["cu_seqlens"] = torch.arange(
+            num_reqs + 1, device="cuda", dtype=torch.int32
+        ) * length
+        inputs["num_accepted_tokens"] = accepted if step else torch.ones_like(rows)
+        plan = torch.stack((base, stash, base if step else source,
+                            accepted - 1 if step else rows * 0,
+                            rows * 0 if step else offsets, checkpoint), dim=1)
+        expected = _gdn_mtp_step(impl, False, state=reference, **fixed, **inputs)
+        actual = _gdn_mtp_step(impl, False, state=state, prefix_plan=plan,
+                               **fixed, **inputs)
+        exact = first == "cuda" and impl == "cuda"
+        for row in range(num_reqs):
+            out_slice = slice(row * length, (row + 1) * length)
+            if exact:
+                assert torch.equal(actual[out_slice], expected[out_slice])
+            else:
+                err = (actual[out_slice].float() - expected[out_slice].float()).norm()
+                assert err <= 2e-3 * expected[out_slice].float().norm()
+            torch.testing.assert_close(
+                state[base[row]], reference[source[row]],
+                atol=0 if exact else 1e-4, rtol=0 if exact else 1e-4
+            )
+            if step == 0:
+                offset = int(offsets[row])
+                if offset:
+                    torch.testing.assert_close(
+                        state[checkpoint[row]], reference[positions[row, offset - 1]],
+                        atol=0 if exact else 1e-4, rtol=0 if exact else 1e-4
+                    )
+                else:
+                    assert state[checkpoint[row]].isnan().all()
+        if step == 0:
+            saved = state[checkpoint].clone()
+        else:
+            torch.testing.assert_close(state[checkpoint], saved, equal_nan=True,
+                                       atol=0, rtol=0)
+    assert torch.equal(state[0], before)
