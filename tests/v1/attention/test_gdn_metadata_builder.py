@@ -24,6 +24,7 @@ from vllm.v1.attention.backends.gdn_attn import (
     GDNAttentionBackend,
     GDNAttentionMetadata,
     GDNAttentionMetadataBuilder,
+    build_deferred_prefix_plan,
     build_flashinfer_kda_checkpoint_plan,
     plan_flashinfer_checkpoints,
 )
@@ -826,4 +827,33 @@ def test_flashinfer_kda_prefill_warmup_keys():
     ) == [
         Key(-5.0, torch.bfloat16, False, False),
         Key(-5.0, torch.bfloat16, False, True),
+    ]
+
+
+def test_deferred_prefix_plan_marks_only_accepted_boundary():
+    """A crossing row targets its private candidate page and carries replay state."""
+    private = torch.tensor([[101, 102, 103], [201, 202, 203]], dtype=torch.int32)
+    continuing = torch.tensor([False, True])
+    previous_accepted = torch.tensor([1, 3], dtype=torch.int32)
+    aligned_slots = torch.tensor([[11, 12, 13], [21, 22, 23]], dtype=torch.int32)
+    conv_accepted = torch.tensor([1, 2], dtype=torch.int32)
+    seq_lens = torch.tensor([130, 66], dtype=torch.int32)
+    query_lens = torch.tensor([4, 2], dtype=torch.int32)
+
+    plan = build_deferred_prefix_plan(
+        private,
+        continuing,
+        previous_accepted,
+        aligned_slots,
+        conv_accepted,
+        seq_lens,
+        query_lens,
+        table=torch.empty(2, 2, dtype=torch.int32),
+        rows=torch.arange(2, dtype=torch.int32),
+        block_size=128,
+    )
+
+    assert plan.tolist() == [
+        [101, 102, 101, 0, 2, 103],
+        [201, 202, 201, 2, 0, 0],
     ]

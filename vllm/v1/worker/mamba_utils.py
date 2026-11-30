@@ -410,6 +410,7 @@ def postprocess_mamba_fused_kernel(
     # ReplaySSM-owned transition; canonical convolution state still needs the
     # generic snapshot at the same block boundary.
     SKIP_TEMPORAL_STATE_COPY: tl.constexpr = False,
+    private_temporal_rows=None,
     # TEMPORAL_TILES: when > 1, the temporal copy body is partitioned across
     # TEMPORAL_TILES CTAs along the u64 inner range. Callers must launch a
     # 3D grid (num_reqs, total_states, TEMPORAL_TILES). Default 1 preserves
@@ -463,6 +464,12 @@ def postprocess_mamba_fused_kernel(
     )
 
     if not needs_copy:
+        return
+
+    # Deferred GDN rows own their temporal state in private pages. The normal
+    # block-alignment path must leave both the private state and its accepted
+    # token counter untouched so the next step can replay from the stash.
+    if private_temporal_rows is not None and tl.load(private_temporal_rows + req_idx):
         return
 
     # Update accepted-token count before early exits (per-request, so only
@@ -519,6 +526,7 @@ def preprocess_mamba_align_fused_kernel(
     num_reqs,
     BLOCK_SIZE: tl.constexpr,
     MAMBA_BLOCK_SIZE: tl.constexpr,
+    private_temporal_rows=None,
     HAS_IDX_MAPPING: tl.constexpr = True,
 ):
     """Fused align preprocess: emit the pre-copy src column/offset AND advance
@@ -556,6 +564,11 @@ def preprocess_mamba_align_fused_kernel(
     new_state_idx = (computed_after + MAMBA_BLOCK_SIZE - 1) // MAMBA_BLOCK_SIZE - 1
     tl.store(state_idx_ptr + req_indices, new_state_idx, mask=mask)
     should_reset = (state_idx >= 0) & (state_idx != new_state_idx)
+    if private_temporal_rows is not None:
+        is_private = tl.load(
+            private_temporal_rows + req_indices, mask=mask, other=False
+        )
+        should_reset &= ~is_private
     tl.store(num_accepted_tokens_ptr + req_indices, 1, mask=mask & should_reset)
 
 
@@ -583,6 +596,7 @@ def precopy_mamba_align_fused_kernel(
     CONV_STATE_DIM_FIRST: tl.constexpr,
     HAS_IDX_MAPPING: tl.constexpr = True,
     ZERO_TEMPORAL_TOKEN_BIAS: tl.constexpr = False,
+    private_temporal_rows=None,
     # TEMPORAL_TILES: see postprocess_mamba_fused_kernel. Default 1 preserves
     # the 2D-grid contract; > 1 requires a 3D grid.
     TEMPORAL_TILES: tl.constexpr = 1,
@@ -618,6 +632,8 @@ def precopy_mamba_align_fused_kernel(
     # state in-block via num_accepted (preserved when no boundary is crossed),
     # so there is nothing to copy.
     if src_col < 0 or src_col == dst_col:
+        return
+    if private_temporal_rows is not None and tl.load(private_temporal_rows + req_idx):
         return
 
     token_bias = tl.load(token_bias_ptr + req_idx)
@@ -775,6 +791,7 @@ class MambaSpecDecodeGPUContext:
     block_table_ptrs: torch.Tensor
     aligned_index_block_table_ptrs: torch.Tensor
     block_table_stride_req: int = 0
+    private_temporal_rows: torch.Tensor | None = None
 
     # persistent output for the once-per-step, all-group aligned-index launch.
     # shape: [num_groups, max_num_reqs, 1 + num_speculative_blocks].
@@ -1171,6 +1188,7 @@ class MambaSpecDecodeGPUContext:
             CONV_STATE_DIM_FIRST=is_conv_state_dim_first(),
             HAS_IDX_MAPPING=idx_mapping is not None,
             ZERO_TEMPORAL_TOKEN_BIAS=self.replayssm is not None,
+            private_temporal_rows=self.private_temporal_rows,
             TEMPORAL_TILES=_TEMPORAL_TILES,
         )
 
@@ -1227,5 +1245,6 @@ class MambaSpecDecodeGPUContext:
             HAS_IDX_MAPPING=True,
             PRECOMPUTED_NEW_COMPUTED=True,
             SKIP_TEMPORAL_STATE_COPY=self.replayssm is not None,
+            private_temporal_rows=self.private_temporal_rows,
             TEMPORAL_TILES=_TEMPORAL_TILES,
         )

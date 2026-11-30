@@ -3012,6 +3012,7 @@ def fused_gdn_decode_post_conv_mtp(
     norm_eps: float = 1e-5,
     output_gate_activation: str = "silu",
     defer_spec_state: bool = False,
+    prefix_plan: torch.Tensor | None = None,
 ) -> torch.Tensor:
     if out is None:
         out = torch.empty_like(output_gate)
@@ -3032,6 +3033,7 @@ def fused_gdn_decode_post_conv_mtp(
         norm_eps,
         output_gate_activation,
         defer_spec_state,
+        prefix_plan,
     )
     return out
 

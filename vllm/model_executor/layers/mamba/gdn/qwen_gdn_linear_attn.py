@@ -20,6 +20,7 @@ from vllm.compilation.breakable_cudagraph import eager_break_during_capture
 from vllm.config import (
     VllmConfig,
     get_current_vllm_config,
+    get_layers_from_vllm_config,
 )
 from vllm.config.mamba import MambaBackendEnum
 from vllm.distributed import (
@@ -37,6 +38,7 @@ from vllm.model_executor.layers.linear import (
     UnquantizedLinearMethod,
 )
 from vllm.model_executor.layers.mamba.abstract import (
+    MambaBase,
     get_mamba_prefill_checkpoint_alignment,
     get_mamba_prefill_checkpoint_grid,
 )
@@ -712,6 +714,37 @@ class ChunkGatedDeltaRule(CustomOp):
 
 @PluggableLayer.register("qwen_gated_delta_net_attention")
 class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
+    def supports_deferred_prefix_cache(self, vllm_config: VllmConfig) -> bool:
+        spec = vllm_config.speculative_config
+        mamba_layers = get_layers_from_vllm_config(vllm_config, MambaBase).values()
+        return bool(
+            vllm_config.cache_config.enable_prefix_caching
+            and current_platform.is_cuda()
+            and vllm_config.model_config.enforce_eager
+            and not vllm_config.scheduler_config.async_scheduling
+            and vllm_config.parallel_config.world_size == 1
+            and vllm_config.parallel_config.data_parallel_size == 1
+            and vllm_config.kv_transfer_config is None
+            and not self.use_replayssm
+            and spec is not None
+            and spec.method == "mtp"
+            and not spec.enable_adaptive_verification
+            and 1 <= self.num_spec <= 8
+            and self.num_spec + 1 <= (vllm_config.cache_config.mamba_block_size or 0)
+            and self.head_k_dim == self.head_v_dim == 128
+            and self.gdn_decode_kernel in ("cuda", "triton")
+            and self.get_state_dtype()[1] == torch.float32
+            and all(
+                isinstance(layer, QwenGatedDeltaNetAttention)
+                and layer.get_state_dtype()[1] == torch.float32
+                and layer.num_spec == self.num_spec
+                and layer.head_k_dim == self.head_k_dim
+                and layer.head_v_dim == self.head_v_dim
+                and layer.gdn_decode_kernel == self.gdn_decode_kernel
+                for layer in mamba_layers
+            )
+        )
+
     def get_state_shape(
         self,
     ) -> tuple[tuple[int, ...], ...]:
@@ -975,16 +1008,18 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         # state per step instead of one per draft token, deferring the rest to
         # the next step. They share the record layout, so a request can move
         # between the fused op and the Triton path from step to step. This
-        # needs an FP32 state, for exactness, no prefix caching, which reads
-        # the per-token states, and room in one state slot for the draft
-        # records. On ROCm the fused op is a Triton port without deferral.
+        # requires FP32 state and room in the stash for every draft record.
+        # Prefix caching also needs the private pages and eager runner above.
         self.defer_gdn_spec_state = (
             (
                 self.gdn_decode_kernel == "triton"
                 or (self.gdn_decode_kernel == "cuda" and not current_platform.is_rocm())
             )
             and self.num_spec > 0
-            and not self.cache_config.enable_prefix_caching
+            and (
+                not self.cache_config.enable_prefix_caching
+                or self.supports_deferred_prefix_cache(self.vllm_config)
+            )
             and self.get_state_dtype()[1] == torch.float32
             and deferred_spec_state_fits(
                 self.num_spec, self.head_k_dim, self.head_v_dim
@@ -2079,18 +2114,34 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         if spec_sequence_masks is not None:
             # spec_state_indices_tensor is always set when spec_sequence_masks is set
             assert spec_state_indices_tensor is not None
+            deferred_plan = attn_metadata.deferred_prefix_plan
+            spec_conv_indices = (
+                deferred_plan[:, 0]
+                if deferred_plan is not None
+                else spec_state_indices_tensor[:, 0]
+            )
             mixed_qkv_spec = causal_conv1d_update(
                 mixed_qkv_spec,
                 conv_state,
                 conv_weights,
                 self.conv1d.bias,
                 self.activation,
-                conv_state_indices=spec_state_indices_tensor[:, 0][  # type: ignore[index]
-                    : attn_metadata.num_spec_decodes  # type: ignore[attr-defined]
+                conv_state_indices=spec_conv_indices[
+                    : attn_metadata.num_spec_decodes
                 ],
                 num_accepted_tokens=num_accepted_tokens,
                 query_start_loc=spec_query_start_loc,
                 max_query_len=spec_state_indices_tensor.size(-1),
+                checkpoint_state_indices=(
+                    deferred_plan[:, 5].contiguous()
+                    if deferred_plan is not None
+                    else None
+                ),
+                checkpoint_offsets=(
+                    deferred_plan[:, 4].contiguous()
+                    if deferred_plan is not None
+                    else None
+                ),
                 validate_data=False,
             )
 
@@ -2248,6 +2299,7 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                     use_qk_l2norm_in_kernel=True,
                     beta_scale=self.beta_scale,
                     defer_spec_state=self.defer_gdn_spec_state,
+                    prefix_plan=attn_metadata.deferred_prefix_plan,
                 )
             )
         else:
@@ -2805,10 +2857,24 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
             conv_weights,
             self.conv1d.bias,
             self.activation,
-            conv_state_indices=state_indices[:num_requests, 0],
+            conv_state_indices=(
+                attn_metadata.deferred_prefix_plan[:, 0]
+                if attn_metadata.deferred_prefix_plan is not None
+                else state_indices[:num_requests, 0]
+            ),
             num_accepted_tokens=num_accepted_tokens[:num_requests],
             query_start_loc=cu_seqlens[: num_requests + 1],
             max_query_len=state_indices.size(1),
+            checkpoint_state_indices=(
+                attn_metadata.deferred_prefix_plan[:, 5].contiguous()
+                if attn_metadata.deferred_prefix_plan is not None
+                else None
+            ),
+            checkpoint_offsets=(
+                attn_metadata.deferred_prefix_plan[:, 4].contiguous()
+                if attn_metadata.deferred_prefix_plan is not None
+                else None
+            ),
             validate_data=False,
         )
         self._forward_core_decode_spec_post_conv_fused_norm(
@@ -2839,6 +2905,8 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         num_requests = attn_metadata.num_spec_decodes
         # Only the CUDA op takes defer_spec_state; the ROCm Triton port never defers.
         defer_kwargs = {"defer_spec_state": True} if self.defer_gdn_spec_state else {}
+        if attn_metadata.deferred_prefix_plan is not None:
+            defer_kwargs["prefix_plan"] = attn_metadata.deferred_prefix_plan
         fused_mtp_decode_impl()(
             mixed_qkv=mixed_qkv,
             a=a,

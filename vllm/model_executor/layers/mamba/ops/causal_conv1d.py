@@ -775,6 +775,8 @@ def _causal_conv1d_update_kernel(
     conv_state_ptr,
     conv_state_indices_ptr,
     num_accepted_tokens_ptr,
+    checkpoint_state_indices_ptr,
+    checkpoint_offsets_ptr,
     query_start_loc_ptr,  # (batch + 1)
     o_ptr,  # (batch, dim, seqlen)
     # Matrix dimensions
@@ -806,6 +808,7 @@ def _causal_conv1d_update_kernel(
     IS_SPEC_DECODING: tl.constexpr,
     NP2_STATELEN: tl.constexpr,
     HAS_NULL_BLOCK: tl.constexpr,
+    HAS_CHECKPOINT: tl.constexpr,
     BLOCK_N: tl.constexpr,
     launch_pdl: tl.constexpr,
 ):
@@ -826,6 +829,12 @@ def _causal_conv1d_update_kernel(
     conv_states_input_coord = tl.load(
         conv_state_indices_ptr + idx_seq * stride_state_indices
     ).to(tl.int64)
+
+    checkpoint_coord = 0
+    checkpoint_offset = 0
+    if HAS_CHECKPOINT:
+        checkpoint_coord = tl.load(checkpoint_state_indices_ptr + idx_seq).to(tl.int64)
+        checkpoint_offset = tl.load(checkpoint_offsets_ptr + idx_seq).to(tl.int64)
 
     if HAS_NULL_BLOCK:  # noqa
         if conv_states_input_coord == null_block_id:
@@ -949,6 +958,29 @@ def _causal_conv1d_update_kernel(
     )[:, None]
     mask = (idx_tokens < state_len)[:, None] & (idx_feats < dim)[None, :]
     tl.store(conv_state_ptrs_target, new_conv_state, mask)
+
+    # The live window starts after the first input. Its slice starting at
+    # checkpoint_offset - 1 holds exactly the history after the boundary input.
+    if HAS_CHECKPOINT and (
+        checkpoint_coord > 0
+        and checkpoint_coord < num_cache_lines
+        and checkpoint_offset > 0
+        and checkpoint_offset <= seqlen
+    ):
+        checkpoint_token = idx_tokens - (checkpoint_offset - 1)
+        checkpoint_target = (
+            conv_state_ptr
+            + checkpoint_coord * stride_conv_state_seq
+            + (idx_feats * stride_conv_state_dim)[None, :]
+            + (checkpoint_token * stride_conv_state_tok)[:, None]
+        )
+        tl.store(
+            checkpoint_target,
+            new_conv_state,
+            mask=((checkpoint_token >= 0) & (checkpoint_token < KERNEL_WIDTH - 1))[
+                :, None
+            ] & mask_w[None, :],
+        )
 
     # STEP 3: init accumulator
     if HAS_BIAS:
@@ -1125,6 +1157,8 @@ def causal_conv1d_update(
     activation: bool | str | None = None,
     conv_state_indices: torch.Tensor | None = None,
     num_accepted_tokens: torch.Tensor | None = None,
+    checkpoint_state_indices: torch.Tensor | None = None,
+    checkpoint_offsets: torch.Tensor | None = None,
     query_start_loc: torch.Tensor | None = None,
     max_query_len: int = -1,
     null_block_id: int = NULL_BLOCK_ID,
@@ -1198,6 +1232,33 @@ def causal_conv1d_update(
         batch = conv_state_indices.size(0)
         dim = x.size(1)
         seqlen = max_query_len
+    if (checkpoint_state_indices is None) != (checkpoint_offsets is None):
+        raise ValueError(
+            "checkpoint_state_indices and checkpoint_offsets must be provided together"
+        )
+    if checkpoint_state_indices is not None:
+        if query_start_loc is None or num_accepted_tokens is None:
+            raise ValueError("checkpoint metadata requires speculative varlen input")
+        if (
+            checkpoint_state_indices.shape != conv_state_indices.shape
+            or checkpoint_offsets.shape != conv_state_indices.shape
+        ):
+            raise ValueError("checkpoint metadata must have one row per sequence")
+        if (
+            checkpoint_state_indices.device != conv_state_indices.device
+            or checkpoint_offsets.device != conv_state_indices.device
+        ):
+            raise ValueError("checkpoint metadata must share the state index device")
+        if (
+            checkpoint_state_indices.dtype != torch.int32
+            or checkpoint_offsets.dtype != torch.int32
+        ):
+            raise ValueError("checkpoint metadata must use int32 tensors")
+        if (
+            not checkpoint_state_indices.is_contiguous()
+            or not checkpoint_offsets.is_contiguous()
+        ):
+            raise ValueError("checkpoint metadata must be contiguous")
     _, width = weight.shape
     if not 2 <= width <= 7:
         raise ValueError(f"causal_conv1d_update supports widths 2 to 7, got {width}")
@@ -1256,6 +1317,8 @@ def causal_conv1d_update(
         conv_state,
         conv_state_indices,
         num_accepted_tokens,
+        checkpoint_state_indices,
+        checkpoint_offsets,
         query_start_loc,
         out,
         # Matrix dimensions
@@ -1287,6 +1350,7 @@ def causal_conv1d_update(
         IS_SPEC_DECODING=num_accepted_tokens is not None,
         NP2_STATELEN=np2_statelen,
         HAS_NULL_BLOCK=null_block_id is not None,
+        HAS_CHECKPOINT=checkpoint_state_indices is not None,
         BLOCK_N=256,
         launch_pdl=current_platform.is_arch_support_pdl(),
     )

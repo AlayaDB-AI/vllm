@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
 import numpy as np
@@ -12,7 +12,11 @@ from vllm.config.compilation import CUDAGraphMode
 from vllm.model_executor.layers.mamba.mamba_utils import MambaStateCopyFuncsByType
 from vllm.triton_utils import tl, triton
 from vllm.utils.torch_utils import async_tensor_h2d
-from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadataBuilder
+from vllm.v1.attention.backends.gdn_attn import (
+    GDNAttentionMetadata,
+    GDNAttentionMetadataBuilder,
+    build_deferred_prefix_plan,
+)
 from vllm.v1.attention.backends.mamba2_attn import (
     Mamba2AttentionMetadata,
     Mamba2AttentionMetadataBuilder,
@@ -100,6 +104,11 @@ class MambaHybridModelState(DefaultModelState):
             if self.prefix_caching and vllm_config.num_speculative_tokens > 0
             else None
         )
+        self._gdn_private_slots: dict[int, torch.Tensor] = {}
+        self._gdn_prev_private_rows = torch.zeros(
+            self.max_num_reqs, dtype=torch.bool, device=device
+        )
+        self._real_prefix_step = False
         self._use_replayssm_trackers = vllm_config.use_replayssm_trackers
         if self._use_replayssm_trackers:
             self._is_prefilling_gpu = torch.zeros(
@@ -126,6 +135,16 @@ class MambaHybridModelState(DefaultModelState):
         super().add_request(req_index, new_req_data)
         # Must reset the speculative acceptance count in this idx which could be stale.
         self.num_accepted_tokens_gpu[req_index].fill_(1)
+        if self._gdn_private_slots:
+            ctx = self._mamba_ctx
+            assert ctx is not None and ctx.private_temporal_rows is not None
+            ctx.private_temporal_rows[req_index] = False
+            private = new_req_data.gdn_private_slots or {}
+            for gid, slots in self._gdn_private_slots.items():
+                base, stash, candidate = private.get(gid, (0, 0, 0))
+                slots[req_index, 0] = base
+                slots[req_index, 1] = stash
+                slots[req_index, 2] = candidate
         if self.prefix_caching:
             # Seed the running state block from the resumed/prefilled position.
             # The column is in mamba blocks. cache_config.block_size is the
@@ -136,6 +155,10 @@ class MambaHybridModelState(DefaultModelState):
             self._mamba_state_idx_gpu[req_index].fill_(
                 (new_req_data.num_computed_tokens - 1) // mamba_block_size
             )
+
+    def update_gdn_candidates(self, req_index: int, candidates: dict[int, int]) -> None:
+        for gid, candidate in candidates.items():
+            self._gdn_private_slots[gid][req_index, 2] = candidate
 
     def initialize_kv_cache(
         self, kv_cache_config: KVCacheConfig, block_tables: BlockTables
@@ -166,6 +189,18 @@ class MambaHybridModelState(DefaultModelState):
             device=self.device,
         )
         mamba_group_ids = self._mamba_ctx.mamba_group_ids
+        if all(
+            kv_cache_config.kv_cache_groups[gid].manager_config.params.deferred_prefix
+            for gid in mamba_group_ids
+        ):
+            self._mamba_ctx.private_temporal_rows = torch.zeros(
+                self.max_num_reqs, dtype=torch.bool, device=self.device
+            )
+            self._gdn_private_slots = {
+                gid: torch.zeros((self.max_num_reqs, 3), dtype=torch.int32,
+                                 device=self.device)
+                for gid in mamba_group_ids
+            }
         # Under PP a step's postprocess runs after later steps re-gathered the
         # batch-ordered input tables, so state copies read the per-request-slot
         # tables. Aligned state indices are for the current batch only.
@@ -197,6 +232,24 @@ class MambaHybridModelState(DefaultModelState):
         ctx = self._mamba_ctx
         assert ctx is not None
 
+        self._real_prefix_step = bool(self._gdn_private_slots)
+        if self._gdn_private_slots:
+            self._gdn_prev_private_rows.copy_(ctx.private_temporal_rows)
+            ctx.private_temporal_rows.zero_()
+            req_slots = input_batch.idx_mapping
+            active = self._gdn_private_slots[next(iter(self._gdn_private_slots))][
+                req_slots, 0
+            ] > 0
+            is_prefilling_np = input_batch.is_prefilling_np
+            if input_batch.prefill_runs_as_decode_np is not None:
+                is_prefilling_np = is_prefilling_np & ~(
+                    input_batch.prefill_runs_as_decode_np
+                )
+            is_prefilling = async_tensor_h2d(
+                torch.from_numpy(is_prefilling_np), device=self.device
+            )
+            active &= ~is_prefilling
+            ctx.private_temporal_rows[req_slots] = active
         replayssm = ctx.replayssm
         # This decision kernel fast-exits per request when no block boundary is
         # crossed. Avoiding the launch would require a CPU sync under async
@@ -214,6 +267,7 @@ class MambaHybridModelState(DefaultModelState):
             num_reqs,
             BLOCK_SIZE=block,
             MAMBA_BLOCK_SIZE=ctx.block_size,
+            private_temporal_rows=ctx.private_temporal_rows,
         )
 
         if replayssm is not None:
@@ -359,6 +413,11 @@ class MambaHybridModelState(DefaultModelState):
             for_cudagraph_capture=for_capture,
             rswa_prefix_lens=input_batch.prompt_lens,
         )
+        if self._real_prefix_step:
+            self._real_prefix_step = False
+            assert not for_capture and cudagraph_mode != CUDAGraphMode.FULL
+            self._prepare_gdn_prefix(input_batch, attn_metadata, block_tables,
+                                     kv_cache_config)
         if self._use_replayssm_trackers:
             self._replayssm_query_start_loc = None
             mamba_metadata = next(
@@ -383,6 +442,65 @@ class MambaHybridModelState(DefaultModelState):
                 attn_metadata, attn_groups, for_capture=for_capture
             )
         return attn_metadata
+
+    def _prepare_gdn_prefix(
+        self,
+        batch: InputBatch,
+        metadata: dict[str, Any],
+        tables: tuple[torch.Tensor, ...],
+        config: KVCacheConfig,
+    ) -> None:
+        ctx = self._mamba_ctx
+        assert ctx is not None and ctx.private_temporal_rows is not None
+        previous = self._gdn_prev_private_rows[batch.idx_mapping]
+        for gid, private in self._gdn_private_slots.items():
+            names = config.kv_cache_groups[gid].layer_names
+            attn = metadata[names[0]]
+            assert isinstance(attn, GDNAttentionMetadata)
+            mask = attn.spec_sequence_masks_cpu
+            if mask is None:
+                continue
+            rows_cpu = mask.nonzero().flatten()
+            rows = async_tensor_h2d(rows_cpu, device=self.device)
+            req_slots = batch.idx_mapping[rows]
+            pair = private[req_slots]
+            # A padded prompt tail still uses the existing prefill publication
+            # protocol. Enter private mode on the first genuine decode.
+            is_prefilling_np = batch.is_prefilling_np
+            if batch.prefill_runs_as_decode_np is not None:
+                is_prefilling_np = is_prefilling_np & ~batch.prefill_runs_as_decode_np
+            prefill = async_tensor_h2d(
+                torch.from_numpy(is_prefilling_np)[rows_cpu], device=self.device
+            )
+            pair = pair.masked_fill(prefill[:, None], 0)
+            is_new_private = (pair[:, 0] > 0) & ~previous[rows]
+            if bool(is_new_private.any()):
+                start = batch.seq_lens[rows] - batch.query_start_loc.diff()[rows]
+                old_columns = ((start - 1) // ctx.block_size).clamp_min(0).long()
+                source_slots = tables[gid][rows, old_columns][is_new_private].long()
+                destination_slots = pair[:, 0][is_new_private].long()
+                layers = self.vllm_config.compilation_config.static_forward_context
+                for name in names:
+                    for state in layers[name].kv_cache:
+                        state[destination_slots] = state[source_slots]
+            assert attn.spec_state_indices_tensor is not None
+            assert attn.num_accepted_tokens is not None
+            plan = build_deferred_prefix_plan(
+                pair,
+                previous[rows],
+                ctx.num_accepted_tokens_snapshot[req_slots],
+                attn.spec_state_indices_tensor,
+                attn.num_accepted_tokens,
+                batch.seq_lens[rows],
+                batch.query_start_loc.diff()[rows],
+                tables[gid],
+                rows,
+                ctx.block_size,
+            )
+            planned = replace(attn, deferred_prefix_plan=plan)
+            for name in names:
+                metadata[name] = planned
+            ctx.private_temporal_rows[req_slots] = pair[:, 0] > 0
 
     def postprocess_state(
         self,

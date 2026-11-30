@@ -1727,6 +1727,15 @@ class Scheduler(SchedulerInterface):
             for req in scheduled_new_reqs
         ]
 
+        for manager in self.kv_cache_manager.deferred_prefix_managers:
+            for req, data in zip(scheduled_new_reqs, new_reqs_data):
+                if data.gdn_private_slots is None:
+                    data.gdn_private_slots = {}
+                base, stash, candidate = manager.private_state_blocks[req.request_id]
+                data.gdn_private_slots[manager.kv_cache_group_id] = (
+                    base.block_id, stash.block_id, candidate.block_id
+                )
+
         with record_function_or_nullcontext("schedule: make_cached_request_data"):
             cached_reqs_data = self._make_cached_request_data(
                 scheduled_running_reqs,
@@ -2042,6 +2051,7 @@ class Scheduler(SchedulerInterface):
         req_ids: list[str] = []
         new_token_ids: list[list[int]] = []
         new_block_ids: list[tuple[list[int], ...] | None] = []
+        gdn_candidate_updates: dict[str, dict[int, int]] = {}
         num_computed_tokens: list[int] = []
         num_output_tokens: list[int] = []
 
@@ -2065,9 +2075,18 @@ class Scheduler(SchedulerInterface):
                     req.num_computed_tokens : req.num_computed_tokens + num_tokens
                 ]
                 new_token_ids.append(token_ids)
-            new_block_ids.append(
-                req_to_new_blocks[req_id].get_block_ids(allow_none=True)
-            )
+            for manager in self.kv_cache_manager.deferred_prefix_managers:
+                candidate = manager.take_gdn_candidate_update(req_id)
+                if candidate is not None:
+                    gdn_candidate_updates.setdefault(req_id, {})[
+                        manager.kv_cache_group_id
+                    ] = candidate
+            if req_id in gdn_candidate_updates:
+                new_block_ids.append(self.kv_cache_manager.get_block_ids(req_id))
+            else:
+                new_block_ids.append(
+                    req_to_new_blocks[req_id].get_block_ids(allow_none=True)
+                )
             num_computed_tokens.append(req.num_computed_tokens)
             num_output_tokens.append(
                 req.num_output_tokens + req.num_output_placeholders
@@ -2083,6 +2102,7 @@ class Scheduler(SchedulerInterface):
             new_block_ids=new_block_ids,
             num_computed_tokens=num_computed_tokens,
             num_output_tokens=num_output_tokens,
+            gdn_candidate_updates=gdn_candidate_updates,
         )
 
     def _reject_on_encoder_cache_embed_mismatch(
@@ -2583,6 +2603,7 @@ class Scheduler(SchedulerInterface):
                     self.kv_cache_manager.cache_blocks(
                         request,
                         request.num_computed_tokens - request.num_in_flight_tokens,
+                        step_finished=True,
                     )
             elif request.pooling_params and pooler_output is not None:
                 # Pooling stops as soon as there is output.

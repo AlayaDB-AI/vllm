@@ -193,7 +193,8 @@ __global__ __launch_bounds__(kThreads, 2) void gdn_decode_post_conv_mtp_kernel(
     const void* __restrict__ norm_weight, __nv_bfloat16* __restrict__ out,
     int H, int HV, int state_indices_width, int dt_bias_type,
     bool norm_weight_is_bf16, float scale, float norm_eps,
-    GdnDecodeStrides strides, bool defer_spec_state) {
+    GdnDecodeStrides strides, bool defer_spec_state, const int* prefix_plan,
+    int64_t num_slots) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 900
   // Reduce binary size on architectures without cluster support.
   if constexpr (SplitV > 1) {
@@ -221,11 +222,19 @@ __global__ __launch_bounds__(kThreads, 2) void gdn_decode_post_conv_mtp_kernel(
   const int accepted = num_accepted_tokens[request];
   const int* row_slots = state_indices + request * state_indices_width;
   // The host only allows deferral for an FP32 state with at least two slots.
-  const bool defer = std::is_same_v<StateT, float> && defer_spec_state;
+  const int* plan = prefix_plan ? prefix_plan + request * 6 : nullptr;
+  const bool defer = std::is_same_v<StateT, float> &&
+                     (plan ? plan[0] > 0 : defer_spec_state);
+  const int base_slot = plan && defer ? plan[0] : row_slots[0];
+  const int stash_slot = defer ? (plan ? plan[1] : row_slots[1]) : 0;
   const int source_slot = accepted > 0 && accepted <= state_indices_width
-                              ? row_slots[defer ? 0 : accepted - 1]
-                              : 0;
-  if (source_slot <= 0 || num_tokens > state_indices_width) {
+      ? (plan ? plan[2] : row_slots[defer ? 0 : accepted - 1]) : 0;
+  const int checkpoint = plan && defer ? plan[5] : 0;
+  const int checkpoint_t = plan && checkpoint > 0 && checkpoint < num_slots &&
+      checkpoint != base_slot && checkpoint != stash_slot ? plan[4] - 1 : -1;
+  if (source_slot <= 0 || source_slot >= num_slots || num_tokens > state_indices_width ||
+      (defer && (base_slot >= num_slots || stash_slot <= 0 ||
+                 stash_slot >= num_slots || stash_slot == base_slot))) {
     for (int linear = tid; linear < num_tokens * kSliceV; linear += kThreads) {
       const int token = bos + linear / kSliceV;
       const int value = slice_begin + linear % kSliceV;
@@ -248,11 +257,11 @@ __global__ __launch_bounds__(kThreads, 2) void gdn_decode_post_conv_mtp_kernel(
   int num_replay = 0;
   if (defer) {
     stash =
-        reinterpret_cast<float*>(state + static_cast<int64_t>(row_slots[1]) *
+        reinterpret_cast<float*>(state + static_cast<int64_t>(stash_slot) *
                                              strides.state_slot) +
         value_head * kStashBlocks * kStashWidth;
     stash_stride = static_cast<int64_t>(HV) * kStashBlocks * kStashWidth;
-    num_replay = accepted - 1;
+    num_replay = plan ? plan[3] : accepted - 1;
   }
   copy_state_chunk<StateT, kChunkV, kDimK, 2>(
       &shared_state[0][0][0], source_state, first_chunk, tid, kThreads);
@@ -431,9 +440,7 @@ __global__ __launch_bounds__(kThreads, 2) void gdn_decode_post_conv_mtp_kernel(
             __float2bfloat16(dot_hq_23.y);
       }
 
-      const int destination_slot =
-          defer ? (t == 0 ? row_slots[0] : 0) : row_slots[t];
-      if (destination_slot > 0) {
+      const auto store_snapshot = [&](int destination_slot) {
         StateT* destination_state =
             state +
             static_cast<int64_t>(destination_slot) * strides.state_slot +
@@ -444,7 +451,10 @@ __global__ __launch_bounds__(kThreads, 2) void gdn_decode_post_conv_mtp_kernel(
           store_state4(destination_state + value * kDimK + k_base,
                        make_float4(h[row][0], h[row][1], h[row][2], h[row][3]));
         }
-      }
+      };
+      const int destination_slot = defer ? (t == 0 ? base_slot : 0) : row_slots[t];
+      if (destination_slot > 0) store_snapshot(destination_slot);
+      if (t == checkpoint_t) store_snapshot(checkpoint);
     }
   }
   __syncthreads();
@@ -601,7 +611,7 @@ void launch_gdn_decode_post_conv_mtp(
     torch::stable::Tensor& out, const __nv_bfloat16* a, const __nv_bfloat16* b,
     const __nv_bfloat16* output_gate, int num_key_heads, int num_value_heads,
     double scale, double norm_eps, GdnDecodeStrides strides,
-    bool defer_spec_state) {
+    bool defer_spec_state, const int* prefix_plan) {
   using torch::headeronly::ScalarType;
 
   const auto dt_bias_scalar_type = dt_bias.scalar_type();
@@ -658,7 +668,7 @@ void launch_gdn_decode_post_conv_mtp(
         num_key_heads, num_value_heads, static_cast<int>(state_indices.size(1)),
         dt_bias_type, norm_weight.scalar_type() == ScalarType::BFloat16,
         static_cast<float>(scale), static_cast<float>(norm_eps), strides,
-        defer_spec_state);
+        defer_spec_state, prefix_plan, state.size(0));
   };
   const cudaError_t error = split_v == 4   ? launch.template operator()<4>()
                             : split_v == 2 ? launch.template operator()<2>()
@@ -680,7 +690,7 @@ void fused_gdn_decode_post_conv_mtp(
     torch::stable::Tensor& state, torch::stable::Tensor const& output_gate,
     torch::stable::Tensor const& norm_weight, torch::stable::Tensor& out,
     double scale, double norm_eps, const std::string& output_gate_activation,
-    bool defer_spec_state) {
+    bool defer_spec_state, std::optional<torch::stable::Tensor> prefix_plan) {
   using torch::headeronly::ScalarType;
 
   STD_TORCH_CHECK(
@@ -800,12 +810,20 @@ void fused_gdn_decode_post_conv_mtp(
   STD_TORCH_CHECK(out.is_contiguous(), "out must be contiguous");
   STD_TORCH_CHECK(norm_eps >= 0.0, "norm_eps must be non-negative");
   STD_TORCH_CHECK(
-      !defer_spec_state || (state_scalar_type == ScalarType::Float &&
-                            state_indices.size(1) > 1 &&
-                            state_indices.size(1) <= kMaxDeferTokens),
+      (!defer_spec_state && !prefix_plan) ||
+          (state_scalar_type == ScalarType::Float &&
+           state_indices.size(1) > 1 && state_indices.size(1) <= kMaxDeferTokens),
       "deferred spec state needs an FP32 state and 2 <= S <= ",
       kMaxDeferTokens);
 
+  if (prefix_plan) {
+    STD_TORCH_CHECK(prefix_plan->is_cuda() &&
+                        prefix_plan->get_device_index() == state.get_device_index() &&
+                        prefix_plan->scalar_type() == ScalarType::Int &&
+                        prefix_plan->is_contiguous() && prefix_plan->dim() == 2 &&
+                        prefix_plan->size(0) == num_requests && prefix_plan->size(1) == 6,
+                    "prefix_plan needs contiguous CUDA int32[N,6]");
+  }
   const GdnDecodeStrides strides{mixed_qkv.stride(0), a.stride(0), b.stride(0),
                                  output_gate.stride(0), state.stride(0)};
   const auto* a_ptr = static_cast<const __nv_bfloat16*>(a.data_ptr());
@@ -818,7 +836,8 @@ void fused_gdn_decode_post_conv_mtp(
         mixed_qkv, a_log, dt_bias, state_indices, cu_seqlens,
         num_accepted_tokens, state, norm_weight, out, a_ptr, b_ptr,
         output_gate_ptr, num_key_heads, num_value_heads, scale, norm_eps,
-        strides, defer_spec_state);
+        strides, defer_spec_state,
+        prefix_plan ? static_cast<const int*>(prefix_plan->data_ptr()) : nullptr);
   };
   const auto dispatch_state_type = [&]<int ValueHeadsPerKeyHead>() {
     if (state_scalar_type == ScalarType::Float) {

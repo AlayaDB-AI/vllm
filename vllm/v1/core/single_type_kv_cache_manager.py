@@ -1863,6 +1863,7 @@ class MambaManager(SingleTypeKVCacheManager):
     class Params(SingleTypeKVCacheManager.Params):
         enable_prefix_caching: bool = False
         num_speculative_blocks: int = 0
+        deferred_prefix: bool = False
         num_prefill_checkpoint_blocks: int = 0
         prefill_checkpoint_alignment: int | None = None
 
@@ -1892,6 +1893,7 @@ class MambaManager(SingleTypeKVCacheManager):
         if params.enable_prefix_caching:
             return (
                 2 + params.num_speculative_blocks + params.num_prefill_checkpoint_blocks
+                + 3 * int(params.deferred_prefix)
             )
         return 1 + params.num_speculative_blocks
 
@@ -1929,6 +1931,10 @@ class MambaManager(SingleTypeKVCacheManager):
             "Mamba prefix caching requires a group built with prefix caching"
         )
         self.prefix_caching = params.enable_prefix_caching
+        self.deferred_prefix = params.deferred_prefix
+        self.private_state_blocks: dict[str, list[KVCacheBlock]] = {}
+        self._pending_gdn_checkpoint: dict[str, int] = {}
+        self._rotated_gdn_candidates: set[str] = set()
         self.num_speculative_blocks: int = params.num_speculative_blocks
         self.prefill_checkpoint_alignment = params.prefill_checkpoint_alignment
         self.has_prefill_checkpoint_blocks = (
@@ -2316,6 +2322,8 @@ class MambaManager(SingleTypeKVCacheManager):
             num_evictable_computed_blocks = self._get_num_evictable_blocks(
                 new_computed_blocks
             )
+            if self.deferred_prefix and request_id not in self.private_state_blocks:
+                num_new_blocks = max(num_new_blocks, 0) + 3
             return num_new_blocks + num_evictable_computed_blocks
 
     def allocate_new_blocks(
@@ -2336,6 +2344,11 @@ class MambaManager(SingleTypeKVCacheManager):
             # We can ignore lookahead tokens because current draft models don't have
             # mamba layers.
             num_tokens = num_tokens_main_model
+            if self.deferred_prefix and request_id not in self.private_state_blocks:
+                # Base, stash, and candidate pages stay outside the positional table.
+                self.private_state_blocks[request_id] = self.block_pool.get_new_blocks(
+                    3
+                )
             req_blocks: list[KVCacheBlock] = self.req_to_blocks[request_id]
             # NOTE(tdouble): this is an over-estimate of how many blocks we need because
             # num_tokens can include draft tokens that will later be rejected.
@@ -2445,6 +2458,38 @@ class MambaManager(SingleTypeKVCacheManager):
                 returned_blocks.extend(new_blocks)
                 return returned_blocks
 
+    def prepare_gdn_checkpoint(self, request_id: str, start: int, end: int) -> None:
+        boundary = (start // self.block_size + 1) * self.block_size
+        if boundary > end:
+            return
+        # A rejected speculative step may schedule the same request again
+        # before the scheduler reaches its final cache publication. Replacing
+        # the descriptor keeps the newest boundary authoritative and leaves
+        # the candidate page private until a completed step commits it.
+        self._pending_gdn_checkpoint[request_id] = boundary
+
+    def settle_gdn_checkpoint(self, request_id: str, computed: int) -> None:
+        boundary = self._pending_gdn_checkpoint.pop(request_id, None)
+        if boundary is None or computed < boundary:
+            return
+        col = boundary // self.block_size - 1
+        blocks = self.req_to_blocks[request_id]
+        private = self.private_state_blocks[request_id]
+        candidate = private[2]
+        old = blocks[col]
+        blocks[col] = candidate
+        if not old.is_null:
+            self.block_pool.free_blocks([old])
+        private[2] = self.block_pool.get_new_blocks(1)[0]
+        self._rotated_gdn_candidates.add(request_id)
+        self._mid_block_states.get(request_id, {}).pop(col, None)
+
+    def take_gdn_candidate_update(self, request_id: str) -> int | None:
+        if request_id not in self._rotated_gdn_candidates:
+            return None
+        self._rotated_gdn_candidates.remove(request_id)
+        return self.private_state_blocks[request_id][2].block_id
+
     def _relocate_speculative_block(
         self, req_blocks: list[KVCacheBlock], block_idx: int
     ) -> None:
@@ -2493,7 +2538,11 @@ class MambaManager(SingleTypeKVCacheManager):
                 for entry in self._pending_boundary_state_offloads
                 if entry[0] != request_id
             ]
-        return super().pop_blocks_for_free(request_id)
+        blocks = super().pop_blocks_for_free(request_id)
+        self._pending_gdn_checkpoint.pop(request_id, None)
+        self._rotated_gdn_candidates.discard(request_id)
+        blocks.extend(self.private_state_blocks.pop(request_id, ()))
+        return blocks
 
     def get_num_skipped_tokens(self, num_computed_tokens: int) -> int:
         """Get the number of tokens whose mamba state are not needed anymore. Mamba only
@@ -2510,6 +2559,9 @@ class MambaManager(SingleTypeKVCacheManager):
         *,
         replay_boundaries: Sequence[int],
     ) -> None:
+        pending = self._pending_gdn_checkpoint.get(request.request_id)
+        if pending is not None:
+            num_tokens = min(num_tokens, pending - 1)
         if self.prefix_caching:
             chunk_range = self._req_chunk_ranges.pop(request.request_id, None)
             if chunk_range is not None:
@@ -2573,10 +2625,14 @@ class MambaManager(SingleTypeKVCacheManager):
         superseded states."""
         if self.keep_decode_resume_state:
             blocks = self.req_to_blocks.get(request.request_id, [])
+            computed = max(
+                0, request.num_computed_tokens - request.num_in_flight_tokens
+            )
+            pending = self._pending_gdn_checkpoint.get(request.request_id)
+            if pending is not None:
+                computed = min(computed, pending - 1)
             idx = self._decode_resume_block_idx(
-                request.request_id,
-                max(0, request.num_computed_tokens - request.num_in_flight_tokens),
-                request.num_prompt_tokens,
+                request.request_id, computed, request.num_prompt_tokens
             )
             num_hashed_tokens = (
                 len(request.block_hashes) * self.block_pool.hash_block_size

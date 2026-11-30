@@ -185,6 +185,10 @@ class KVCacheManager:
             for manager in self.coordinator.single_type_managers:
                 if isinstance(manager, MambaManager):
                     manager.shared_prefix_checkpoint = True
+        self.deferred_prefix_managers = [
+            manager for manager in self.coordinator.single_type_managers
+            if isinstance(manager, MambaManager) and manager.deferred_prefix
+        ]
         self.num_kv_cache_groups = len(kv_cache_config.kv_cache_groups)
         self.block_pool = self.coordinator.block_pool
         # Called when an allocation is short; returns True only if it can now proceed.
@@ -686,6 +690,13 @@ class KVCacheManager:
             total_computed_tokens + num_new_tokens,
             request.num_tokens,
         )
+        if self.deferred_prefix_managers and total_computed_tokens >= prefill_end:
+            for manager in self.deferred_prefix_managers:
+                manager.prepare_gdn_checkpoint(
+                    request.request_id, total_computed_tokens, num_tokens_main_model
+                )
+            # Even the base token still needs this forward's checkpoint stores.
+            num_tokens_to_cache = min(num_tokens_to_cache, total_computed_tokens)
         self.coordinator.cache_blocks(request, num_tokens_to_cache)
 
         return self.create_kv_cache_blocks(new_blocks)
@@ -844,15 +855,21 @@ class KVCacheManager:
 
         return cached_tokens or 0
 
-    def cache_blocks(self, request: Request, num_computed_tokens: int) -> None:
+    def cache_blocks(
+        self, request: Request, num_computed_tokens: int, *, step_finished: bool = False
+    ) -> None:
         """Cache the blocks for the request, if enabled.
 
         Args:
             request: The request to cache the blocks.
             num_computed_tokens: The number of computed tokens, including tokens
                 that are already cached and tokens to be cached.
+            step_finished: Whether the deferred GDN candidate may be published.
 
         """
+        if step_finished:
+            for manager in self.deferred_prefix_managers:
+                manager.settle_gdn_checkpoint(request.request_id, num_computed_tokens)
         if self.enable_caching:
             self.coordinator.cache_blocks(request, num_computed_tokens)
 
