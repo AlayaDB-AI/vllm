@@ -261,6 +261,7 @@ def bench_copy_mamba_state_block(
     state_elem_sizes_ptr,
     state_inner_sizes_ptr,
     state_conv_widths_ptr,
+    state_deferred_gdn_ptr,
     state_group_indices_ptr,
     state_dim_row_count_ptr,
     state_dim_row_stride_ptr,
@@ -291,6 +292,7 @@ def bench_copy_mamba_state_block(
         state_elem_sizes_ptr,
         state_inner_sizes_ptr,
         state_conv_widths_ptr,
+        state_deferred_gdn_ptr,
         state_group_indices_ptr,
         state_dim_row_count_ptr,
         state_dim_row_stride_ptr,
@@ -346,7 +348,7 @@ def build_gpu_context(
         shapes=(tuple(conv.shape[1:]), tuple(temporal.shape[1:])),
         dtypes=(conv.dtype, temporal.dtype),
     )
-    layer_config = MambaManager.layer_config(spec, mamba_cache_mode="align")
+    layer_config = MambaManager.layer_config(spec)
     kv_cache_config = KVCacheConfig(
         num_blocks=conv.shape[0],
         kv_cache_tensors=[],
@@ -439,6 +441,7 @@ def bench_one(
         ctx.state_elem_sizes,
         ctx.state_inner_sizes,
         ctx.state_conv_widths,
+        ctx.state_deferred_gdn,
         ctx.state_group_indices,
         ctx.state_dim_row_count,
         ctx.state_dim_row_stride,

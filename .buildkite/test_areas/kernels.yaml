@@ -818,6 +818,7 @@ steps:
   - vllm/triton_utils/allocation.py
   - vllm/triton_utils/tensor_descriptor.py
   - vllm/v1/attention/backends/gdn_attn.py
+  - vllm/v1/worker/mamba_utils.py
   working_dir: "/vllm-workspace/"
   commands:
     - pytest -v -s tests/kernels/mamba
