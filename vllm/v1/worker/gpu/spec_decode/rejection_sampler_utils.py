@@ -1180,6 +1180,7 @@ def rejection_sample(
     fly_entropy_top_k: int = 3,
     skip_masked_vocab_blocks: bool = False,
     draft_temperature: torch.Tensor | None = None,
+    acceptance_limits: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     assert target_logits.ndim == 2 and target_logits.stride(-1) == 1
     if draft_temperature is None:
@@ -1195,6 +1196,10 @@ def rejection_sample(
     )
     num_reqs = cu_num_logits.shape[0] - 1
     num_logits, vocab_size = target_logits.shape
+    if acceptance_limits is not None:
+        assert acceptance_limits.shape == (num_reqs,)
+        assert acceptance_limits.device == target_logits.device
+        assert acceptance_limits.dtype == torch.int32
 
     watermark = contexts is not None
     assert watermark == (watermarking is not None) == (watermark_key is not None), (
