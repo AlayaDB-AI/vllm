@@ -38,6 +38,7 @@ from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers
 from vllm.v1.worker.gpu.model_states import mamba_hybrid
 from vllm.v1.worker.gpu.model_states.mamba_hybrid import (
     MambaHybridModelState,
+    compute_deferred_gdn_acceptance_limits,
 )
 from vllm.v1.worker.gpu.model_states.recoverssm import RecoverSSMState
 from vllm.v1.worker.mamba_utils import MambaSpecDecodeGPUContext
@@ -53,6 +54,25 @@ def _recoverssm_attn_groups(layer_name: str) -> list[list[AttentionGroup]]:
 
 GPU_DEVICE = current_platform.device_type
 HAS_GPU = current_platform.is_cuda_alike() or current_platform.is_xpu()
+
+
+def test_deferred_gdn_acceptance_limits_stop_before_block_boundary() -> None:
+    seq_lens = torch.tensor([130, 66, 130], dtype=torch.int32)
+    query_lens = torch.tensor([4, 2, 4], dtype=torch.int32)
+    decode_mask = torch.tensor([True, True, False])
+
+    limits = compute_deferred_gdn_acceptance_limits(
+        seq_lens,
+        query_lens,
+        block_size=128,
+        decode_mask=decode_mask,
+        default_limit=4,
+    )
+
+    # The first row starts at 126 and may only commit one output. The second
+    # row starts at 64 and has no boundary in this window. Prefill rows retain
+    # the normal speculative window limit.
+    assert limits.tolist() == [1, 4, 4]
 
 
 @pytest.mark.skipif(not current_platform.is_cuda(), reason="Requires CUDA")

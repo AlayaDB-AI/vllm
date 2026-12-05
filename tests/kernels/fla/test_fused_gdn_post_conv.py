@@ -608,11 +608,13 @@ def _gdn_mtp_step(
     )
 
 
-def _gdn_mtp_steps(num_reqs: int, num_speculative_tokens: int, num_steps: int):
+def _gdn_mtp_steps(
+    num_reqs: int, num_speculative_tokens: int, num_steps: int, num_v_heads: int = 32
+):
     """Random spec-decode steps: each accepts a prefix of the previous step's
     tokens, then runs a new step of random length."""
     device = "cuda"
-    H, HV = 16, 32
+    H, HV = 16, num_v_heads
     max_query_len = num_speculative_tokens + 1
     query_lens = [1] * num_reqs
     for step in range(num_steps):
@@ -638,9 +640,14 @@ def _gdn_mtp_steps(num_reqs: int, num_speculative_tokens: int, num_steps: int):
         )
 
 
-def _gdn_mtp_setup(num_reqs: int, num_speculative_tokens: int):
+def _gdn_mtp_setup(
+    num_reqs: int,
+    num_speculative_tokens: int,
+    num_v_heads: int = 32,
+    state_padding_floats: int = 0,
+):
     device = "cuda"
-    H, HV = 16, 32
+    H, HV = 16, num_v_heads
     max_query_len = num_speculative_tokens + 1
     num_entries = num_reqs * max_query_len
     fixed = dict(
@@ -652,9 +659,14 @@ def _gdn_mtp_setup(num_reqs: int, num_speculative_tokens: int):
         ).view(num_reqs, max_query_len),
         num_k_heads=H,
     )
-    state = 0.1 * torch.randn(
-        num_entries + 1, HV, 128, 128, dtype=torch.float32, device=device
+    storage = torch.randn(
+        num_entries + 1,
+        HV * 128 * 128 + state_padding_floats,
+        dtype=torch.float32,
+        device=device,
     )
+    storage.mul_(0.1)
+    state = storage[:, : HV * 128 * 128].view(num_entries + 1, HV, 128, 128)
     return fixed, state
 
 
@@ -670,18 +682,34 @@ def _skip_without_fused_mtp_op() -> None:
 # One request leaves SMs idle, so the CUDA kernel splits V; 16 do not.
 @pytest.mark.parametrize("num_reqs", [1, 3, 16])
 @pytest.mark.parametrize("num_speculative_tokens", [3, 8, 14])
+@pytest.mark.parametrize(
+    ("num_v_heads", "state_padding_floats"),
+    [(32, 0), (48, 65536)],
+    ids=["ratio2-contiguous", "ratio3-padded"],
+)
 @torch.inference_mode()
 def test_fused_gdn_decode_post_conv_mtp_defer_spec_state(
-    num_reqs: int, num_speculative_tokens: int
+    num_reqs: int,
+    num_speculative_tokens: int,
+    num_v_heads: int,
+    state_padding_floats: int,
 ) -> None:
     """Deferred stores replay the accepted tokens with the per-token arithmetic,
     so outputs and the slot-0 state are bit-identical, step after step."""
     _skip_without_fused_mtp_op()
     torch.manual_seed(0)
-    fixed, state = _gdn_mtp_setup(num_reqs, num_speculative_tokens)
-    state_defer = state.clone()
+    # The 48-head case matches the audited 27B temporal-cache page stride.
+    fixed, state = _gdn_mtp_setup(
+        num_reqs, num_speculative_tokens, num_v_heads, state_padding_floats
+    )
+    assert state.stride(0) == num_v_heads * 128 * 128 + state_padding_floats
+    state_defer = torch.empty_strided(
+        state.shape, state.stride(), dtype=state.dtype, device=state.device
+    ).copy_(state)
     first_slots = fixed["state_indices"][:, 0].long()
-    for step, inputs in enumerate(_gdn_mtp_steps(num_reqs, num_speculative_tokens, 8)):
+    for step, inputs in enumerate(
+        _gdn_mtp_steps(num_reqs, num_speculative_tokens, 8, num_v_heads)
+    ):
         expected = _gdn_mtp_step("cuda", False, state=state, **fixed, **inputs)
         actual = _gdn_mtp_step("cuda", True, state=state_defer, **fixed, **inputs)
         assert torch.equal(actual, expected), f"output differs at step {step}"

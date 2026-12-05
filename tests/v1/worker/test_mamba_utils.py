@@ -388,7 +388,7 @@ def _make_mock_attention(
     conv_state: torch.Tensor, temporal_state: torch.Tensor
 ) -> MagicMock:
     """Create a mock attention object with kv_cache."""
-    attention = MagicMock(use_flashinfer_replayssm=False)
+    attention = MagicMock(use_flashinfer_replayssm=False, defer_gdn_spec_state=False)
     attention.kv_cache = [conv_state, temporal_state]
     return attention
 
@@ -1125,6 +1125,7 @@ def _run_gpu_postprocess(
         gpu_ctx.state_elem_sizes,
         gpu_ctx.state_inner_sizes,
         gpu_ctx.state_conv_widths,
+        gpu_ctx.state_deferred_gdn,
         gpu_ctx.state_group_indices,
         gpu_ctx.state_dim_row_count,
         gpu_ctx.state_dim_row_stride,

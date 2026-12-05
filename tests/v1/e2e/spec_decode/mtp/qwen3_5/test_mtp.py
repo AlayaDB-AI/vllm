@@ -4,6 +4,7 @@
 import json
 from pathlib import Path
 from typing import TYPE_CHECKING
+from unittest.mock import patch
 
 import pytest
 import torch
@@ -63,6 +64,99 @@ class MTPInputRecorder:
     def read_mtp_inputs(self) -> list[tuple[list[int], list[int]]]:
         self.mtp_input_hook.remove()
         return self.mtp_inputs
+
+
+class DeferredGDNProbe:
+    """Observe deferred activation and actual CUDA graph launches in the worker."""
+
+    model_runner: "GPUModelRunner"
+
+    def start_deferred_probe(
+        self, trim_adaptive_budget: bool = False
+    ) -> dict[str, int | bool]:
+        runner = self.model_runner
+        layers = runner.vllm_config.compilation_config.static_forward_context.values()
+        flags = [
+            layer.defer_gdn_spec_state
+            for layer in layers
+            if hasattr(layer, "defer_gdn_spec_state")
+        ]
+        self.target_graph_replays = 0
+        manager = runner.cudagraph_manager
+        assert manager is not None
+        self.original_target_fullgraph = manager.run_fullgraph
+
+        def observe_target_fullgraph(desc):
+            result = self.original_target_fullgraph(desc)
+            self.target_graph_replays += 1
+            return result
+
+        self.target_graph_patch = patch.object(
+            manager, "run_fullgraph", side_effect=observe_target_fullgraph
+        )
+        self.target_graph_patch.start()
+        self.adaptive_steps = 0
+        self.adaptive_trimmed_steps = 0
+        self.adaptive_budgets: set[int] = set()
+        adaptive = runner.adaptive_verification
+        if trim_adaptive_budget:
+            assert adaptive is not None
+            # Price verification past one draft prohibitively, so the real
+            # adaptive selector exercises shorter windows on every device.
+            adaptive.set_cost_curves(
+                [(1, 1.0), (4, 1.0)],
+                [(1, 1.0), (2, 1.0), (3, 1e6), (16, 1e6)],
+            )
+        if adaptive is not None:
+            original_budget = adaptive.get_num_tokens
+
+            def observe_budget(*args, **kwargs):
+                result = original_budget(*args, **kwargs)
+                assert adaptive is not None
+                budget = adaptive._batch_budget
+                assert budget is not None
+                scheduled, _, admitted = budget
+                self.adaptive_steps += 1
+                self.adaptive_trimmed_steps += admitted < sum(scheduled.values())
+                self.adaptive_budgets.add(admitted)
+                return result
+
+            self.adaptive_probe_patch = patch.object(
+                adaptive, "get_num_tokens", side_effect=observe_budget
+            )
+            self.adaptive_probe_patch.start()
+        self.deferred_profiler = torch.profiler.profile(
+            activities=[
+                torch.profiler.ProfilerActivity.CPU,
+                torch.profiler.ProfilerActivity.CUDA,
+            ]
+        )
+        self.deferred_profiler.__enter__()
+        return {
+            "gdn_layers": len(flags),
+            "deferred_layers": sum(flags),
+            "async_scheduling": runner.vllm_config.scheduler_config.async_scheduling,
+            "adaptive_verification": adaptive is not None,
+        }
+
+    def finish_deferred_probe(self) -> dict[str, int]:
+        self.target_graph_patch.stop()
+        if self.model_runner.adaptive_verification is not None:
+            self.adaptive_probe_patch.stop()
+        self.deferred_profiler.__exit__(None, None, None)
+        launches = sum(
+            event.count
+            for event in self.deferred_profiler.key_averages()
+            if event.key in ("cudaGraphLaunch", "hipGraphLaunch")
+        )
+        return {
+            "target_fullgraph_replays": self.target_graph_replays,
+            "device_graph_launches": launches,
+            "adaptive_verification_steps": self.adaptive_steps,
+            "adaptive_trimmed_steps": self.adaptive_trimmed_steps,
+            "adaptive_budget_variants": len(self.adaptive_budgets),
+            "adaptive_max_budget": max(self.adaptive_budgets, default=0),
+        }
 
 
 def _add_random_mtp_module(model_name: str, path: Path) -> Path:
@@ -294,6 +388,190 @@ def test_qwen3_5_mtp_prefix_cache_reuses_last_safe_block(
             name_1="warm_mtp",
             always_check_logprobs=True,
         )
+
+
+@pytest.mark.parametrize("model_name", ["Qwen/Qwen3.5-0.8B-Base"])
+@pytest.mark.parametrize(
+    (
+        "enforce_eager",
+        "async_scheduling",
+        "num_spec_tokens",
+        "retention",
+        "expected_deferred",
+        "connector",
+        "adaptive",
+        "trim_adaptive_budget",
+    ),
+    [
+        pytest.param(True, False, 3, 0, True, None, False, False, id="eager-sync"),
+        pytest.param(False, False, 3, 0, True, None, False, False, id="graph-sync"),
+        pytest.param(True, True, 3, 0, True, None, False, False, id="eager-async"),
+        pytest.param(False, True, 3, 0, True, None, False, False, id="graph-async"),
+        pytest.param(
+            False, True, 3, 0, True, None, True, False, id="graph-async-adaptive"
+        ),
+        pytest.param(
+            False, True, 3, 0, True, None, True, True, id="graph-async-adaptive-trim"
+        ),
+        pytest.param(
+            False,
+            True,
+            14,
+            None,
+            True,
+            None,
+            False,
+            False,
+            id="graph-async-mtp14-dense",
+        ),
+        pytest.param(
+            False,
+            True,
+            15,
+            0,
+            False,
+            None,
+            False,
+            False,
+            id="graph-async-mtp15-fallback",
+        ),
+        pytest.param(
+            False,
+            True,
+            3,
+            0,
+            True,
+            "OffloadingConnector",
+            False,
+            False,
+            id="graph-async-offload",
+        ),
+        pytest.param(
+            False,
+            True,
+            3,
+            0,
+            True,
+            "SimpleCPUOffloadConnector",
+            False,
+            False,
+            id="graph-async-cpu-offload",
+        ),
+    ],
+)
+@single_gpu_only
+def test_deferred_gdn_decode_prefix_hit_matches_cold_cache(
+    vllm_runner,
+    monkeypatch,
+    model_name,
+    enforce_eager,
+    async_scheduling,
+    num_spec_tokens,
+    retention,
+    expected_deferred,
+    connector,
+    adaptive,
+    trim_adaptive_budget,
+):
+    """A checkpoint produced during decode survives continued decoding and reuse."""
+    if current_platform.is_rocm():
+        monkeypatch.setenv("VLLM_GDN_DECODE_KERNEL", "triton")
+    with vllm_runner(
+        model_name,
+        max_model_len=2048,
+        max_num_seqs=4,
+        enable_prefix_caching=True,
+        mamba_ssm_cache_dtype="float32",
+        prefix_cache_retention_interval=retention,
+        attention_backend="TRITON_ATTN",
+        enforce_eager=enforce_eager,
+        async_scheduling=async_scheduling,
+        limit_mm_per_prompt={"image": 0, "video": 0},
+        worker_extension_cls=f"{__name__}.DeferredGDNProbe",
+        kv_transfer_config=None
+        if connector is None
+        else {
+            "kv_connector": connector,
+            "kv_role": "kv_both",
+            "kv_connector_extra_config": {"cpu_bytes_to_use": 512 << 20},
+        },
+        speculative_config={
+            "method": "mtp",
+            "num_speculative_tokens": num_spec_tokens,
+            "enable_adaptive_verification": adaptive,
+        },
+        compilation_config={"cudagraph_capture_sizes": [4, 8, 16]},
+    ) as runner:
+        llm = runner.llm
+        (status,) = llm.collective_rpc(
+            "start_deferred_probe", args=(trim_adaptive_budget,)
+        )
+        assert status["gdn_layers"] > 0
+        # For K=V=128, PR69160's existing stash holds at most 14 records.
+        assert status["deferred_layers"] == (
+            status["gdn_layers"] if expected_deferred else 0
+        )
+        assert status["async_scheduling"] == async_scheduling
+        assert status["adaptive_verification"] == adaptive
+        block_size = llm.llm_engine.vllm_config.cache_config.mamba_block_size
+        assert block_size is not None
+        tokenizer = llm.get_tokenizer()
+        source = tokenizer.encode(
+            "Write a detailed explanation of prime numbers. " * 200
+        )
+        prompt_ids = source[: block_size - 2]
+        producer = llm.generate(
+            [TokensPrompt(prompt_token_ids=prompt_ids)],
+            SamplingParams(temperature=0, ignore_eos=True, max_tokens=block_size + 18),
+        )[0]
+        # Both full blocks include generated tokens; neither is a prefill checkpoint.
+        checkpoint_prefix = (
+            prompt_ids + list(producer.outputs[0].token_ids)[: block_size + 3]
+        )
+        # MTP prefix hashes include the following token as hash lookahead.
+        assert len(checkpoint_prefix) == 2 * block_size + 1
+        consumer = TokensPrompt(
+            prompt_token_ids=checkpoint_prefix
+            + tokenizer.encode("\nNow explain how this relates to cryptography.")
+        )
+        params = SamplingParams(
+            temperature=0, ignore_eos=True, max_tokens=32, logprobs=5
+        )
+        warm = llm.generate([consumer], params)[0]
+        assert warm.num_cached_tokens is not None
+        assert warm.num_cached_tokens >= 2 * block_size
+        assert llm.reset_prefix_cache()
+        cold = llm.generate([consumer], params)[0]
+        assert cold.num_cached_tokens == 0
+        check_logprobs_close(
+            outputs_0_lst=[
+                (
+                    list(warm.outputs[0].token_ids),
+                    warm.outputs[0].text,
+                    warm.outputs[0].logprobs,
+                )
+            ],
+            outputs_1_lst=[
+                (
+                    list(cold.outputs[0].token_ids),
+                    cold.outputs[0].text,
+                    cold.outputs[0].logprobs,
+                )
+            ],
+            name_0="decode_prefix_hit",
+            name_1="cold_prefix",
+            always_check_logprobs=True,
+        )
+        (graph_launches,) = llm.collective_rpc("finish_deferred_probe")
+        print({"activation": status, "graphs": graph_launches})
+        if adaptive:
+            assert graph_launches["adaptive_verification_steps"] > 0
+        if trim_adaptive_budget:
+            assert graph_launches["adaptive_trimmed_steps"] > 0
+            assert graph_launches["adaptive_max_budget"] == 1
+        if not enforce_eager:
+            assert graph_launches["target_fullgraph_replays"] > 0
+            assert graph_launches["device_graph_launches"] > 0
 
 
 @single_gpu_only

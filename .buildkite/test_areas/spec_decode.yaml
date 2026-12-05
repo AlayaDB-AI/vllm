@@ -250,6 +250,10 @@ steps:
   source_file_dependencies:
     - vllm/v1/spec_decode/
     - vllm/v1/worker/gpu/spec_decode/
+    - vllm/v1/worker/gpu/model_states/
+    - vllm/v1/worker/gpu/model_runner.py
+    - vllm/v1/worker/mamba_utils.py
+    - vllm/model_executor/layers/mamba/gdn/
     - vllm/v1/attention/backends/
     - vllm/transformers_utils/configs/speculators/
     - vllm/model_executor/models/qwen3_5_mtp.py
@@ -271,6 +275,9 @@ steps:
       source_file_dependencies:
       - vllm/v1/spec_decode/
       - vllm/v1/worker/gpu/spec_decode/
+      - vllm/v1/worker/gpu/model_states/
+      - vllm/v1/worker/gpu/model_runner.py
+      - vllm/v1/worker/mamba_utils.py
       - vllm/model_executor/model_loader/
       - vllm/v1/sample/
       - vllm/model_executor/layers/

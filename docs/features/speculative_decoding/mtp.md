@@ -69,6 +69,11 @@ vllm serve XiaomiMiMo/MiMo-7B-Base \
 
 ## Notes
 
+- Qwen GDN models can retain deferred speculative state stores with prefix
+  caching when the existing FP32 state and kernel requirements are met. Near a
+  Mamba cache boundary, vLLM may commit a shorter prefix of the verified output
+  so the next step can save the boundary state. This keeps the existing cache
+  allocation budget. See [GDN prefix-cache alignment](../../design/gdn_prefix_cache_v2.md).
 - MTP only works for model families that support MTP in vLLM.
 - `num_speculative_tokens` controls speculative depth. A small value like `1`
   is a good default to start with.

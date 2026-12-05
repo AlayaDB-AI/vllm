@@ -123,7 +123,17 @@ def _build_meta(convs, ssms, device, conv_state_dim_first):
     return base, blk_stride, elem, inner, width, group, drc, drs
 
 
-def _reference(convs, ssms, bt, src_col, dst_col, bias, num_reqs, conv_dim_first):
+def _reference(
+    convs,
+    ssms,
+    bt,
+    src_col,
+    dst_col,
+    bias,
+    num_reqs,
+    conv_dim_first,
+    deferred_gdn=None,
+):
     """Apply the V1 copy semantics on clones, reading from the pre-copy state."""
     conv_pre = [c.clone() for c in convs]
     ssm_pre = [s.clone() for s in ssms]
@@ -134,15 +144,27 @@ def _reference(convs, ssms, bt, src_col, dst_col, bias, num_reqs, conv_dim_first
         if sc < 0 or sc == dc:
             continue
         sblk, dblk = int(bt[r, sc]), int(bt[r, dc])
-        tblk = int(bt[r, sc + tb])  # temporal src column shifted by bias
         for layer in range(NUM_LAYERS):
+            temporal_state_idx = layer * 2 + 1
+            temporal_src_col = sc
+            deferred = deferred_gdn is not None and bool(
+                deferred_gdn[temporal_state_idx]
+            )
+            if not deferred:
+                temporal_src_col += tb
+            tblk = int(bt[r, temporal_src_col])
+            conv_bias = 0 if deferred else tb
             if conv_dim_first:
-                conv_ref[layer][dblk, :, : CONV_WIDTH - tb] = conv_pre[layer][
-                    sblk, :, tb:
+                conv_ref[layer][dblk, :, : CONV_WIDTH - conv_bias] = conv_pre[layer][
+                    sblk, :, conv_bias:
                 ]
             else:
-                conv_ref[layer][dblk, : CONV_WIDTH - tb] = conv_pre[layer][sblk, tb:]
+                conv_ref[layer][dblk, : CONV_WIDTH - conv_bias] = conv_pre[layer][
+                    sblk, conv_bias:
+                ]
             ssm_ref[layer][dblk] = ssm_pre[layer][tblk]
+            if deferred:
+                ssm_ref[layer][int(bt[r, dc + 1])] = ssm_pre[layer][int(bt[r, sc + 1])]
     return conv_ref, ssm_ref
 
 
@@ -194,6 +216,7 @@ def test_precopy_matches_v1_copy_specs(
     base, blk_stride, elem, inner, width, group, drc, drs = _build_meta(
         convs, ssms, device, conv_state_dim_first
     )
+    deferred_temporal = torch.zeros_like(width, dtype=torch.bool)
     bt_ptrs = torch.tensor([bt.data_ptr()], dtype=torch.int64, device=device)
     # Non-identity mapping: block-table rows are request slots, not batch rows.
     idx_mapping = torch.arange(num_reqs, dtype=torch.int32, device=device).flip(0)
@@ -209,6 +232,7 @@ def test_precopy_matches_v1_copy_specs(
         elem,
         inner,
         width,
+        deferred_temporal,
         group,
         drc,
         drs,
@@ -219,6 +243,78 @@ def test_precopy_matches_v1_copy_specs(
         HAS_IDX_MAPPING=has_idx_mapping,
         TEMPORAL_TILES=temporal_tiles,
     )
+    torch.accelerator.synchronize()
+
+    for layer in range(NUM_LAYERS):
+        torch.testing.assert_close(convs[layer], conv_ref[layer], rtol=0, atol=0)
+        torch.testing.assert_close(ssms[layer], ssm_ref[layer], rtol=0, atol=0)
+
+
+@_parametrize("conv_state_dim_first", [False, True])
+@_parametrize("cols", [(1, 2), (2, 1), (1, 3), (3, 1)])
+@_parametrize("token_bias", [0, 2])
+@_parametrize("temporal_tiles", [1, _TEMPORAL_TILES])
+@_cuda_required
+def test_deferred_migration_preserves_live_stash_and_conv(
+    conv_state_dim_first, cols, token_bias, temporal_tiles
+):
+    """Overlap in either direction preserves deferred records and ordinary state."""
+    device = torch.device("cuda")
+    num_reqs = 2
+    num_blocks = num_reqs * MAX_COLS + 1
+    bt = torch.empty(num_reqs, MAX_COLS, dtype=torch.int32, device=device)
+    for r in range(num_reqs):
+        bt[r] = torch.arange(
+            1 + r * MAX_COLS,
+            1 + (r + 1) * MAX_COLS,
+            dtype=torch.int32,
+            device=device,
+        )
+    src_col = torch.full((num_reqs,), cols[0], dtype=torch.int32, device=device)
+    dst_col = torch.full((num_reqs,), cols[1], dtype=torch.int32, device=device)
+    bias = torch.full((num_reqs,), token_bias, dtype=torch.int32, device=device)
+    convs, ssms = _build_state(num_blocks, device, conv_state_dim_first)
+    deferred_temporal = torch.zeros(NUM_LAYERS * 2, dtype=torch.bool, device=device)
+    deferred_temporal[:4] = True
+    conv_ref, ssm_ref = _reference(
+        convs,
+        ssms,
+        bt.cpu(),
+        src_col.cpu(),
+        dst_col.cpu(),
+        bias.cpu(),
+        num_reqs,
+        conv_state_dim_first,
+        deferred_temporal.cpu(),
+    )
+    base, blk_stride, elem, inner, width, group, drc, drs = _build_meta(
+        convs, ssms, device, conv_state_dim_first
+    )
+    bt_ptrs = torch.tensor([bt.data_ptr()], dtype=torch.int64, device=device)
+    for phase in range(2):
+        precopy_mamba_align_fused_kernel[(num_reqs, NUM_LAYERS * 2, temporal_tiles)](
+            dst_col,
+            src_col,
+            bias,
+            bt_ptrs,
+            bt.stride(0),
+            base,
+            blk_stride,
+            elem,
+            inner,
+            width,
+            deferred_temporal,
+            group,
+            drc,
+            drs,
+            None,
+            num_reqs,
+            COPY_BLOCK_SIZE=1024,
+            CONV_STATE_DIM_FIRST=conv_state_dim_first,
+            HAS_IDX_MAPPING=False,
+            DEFERRED_COPY_PHASE=phase,
+            TEMPORAL_TILES=temporal_tiles,
+        )
     torch.accelerator.synchronize()
 
     for layer in range(NUM_LAYERS):
@@ -262,6 +358,7 @@ def test_v2_postprocess_indexes_block_tables_by_req_slot(conv_state_dim_first):
     base, blk_stride, elem, inner, width, group, drc, drs = _build_meta(
         convs, ssms, device, conv_state_dim_first
     )
+    deferred_temporal = torch.zeros_like(width, dtype=torch.bool)
     bt_ptrs = torch.tensor([bt.data_ptr()], dtype=torch.int64, device=device)
     idx_mapping = torch.tensor([2, 0, 3, 1], dtype=torch.int32, device=device)
     postprocess_mamba_fused_kernel[(num_reqs, NUM_LAYERS * 2, 1)](
@@ -277,6 +374,7 @@ def test_v2_postprocess_indexes_block_tables_by_req_slot(conv_state_dim_first):
         elem,
         inner,
         width,
+        deferred_temporal,
         group,
         drc,
         drs,

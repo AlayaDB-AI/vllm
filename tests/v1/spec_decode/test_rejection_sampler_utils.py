@@ -857,6 +857,52 @@ def test_greedy_rejection_sample(num_speculative_steps: int):
     )
 
 
+@pytest.mark.parametrize("num_steps", [1, 3, 15])
+@pytest.mark.parametrize("temperature", [0.0, 0.7])
+@pytest.mark.parametrize("use_block_verification", [False, True])
+def test_acceptance_limit_clips_only_the_committed_prefix(
+    num_steps, temperature, use_block_verification
+):
+    """Boundary alignment keeps a valid sampled prefix and changes its length."""
+    device = DEVICE
+    inputs = _build_rejection_sample_inputs(
+        torch.zeros(64, device=device),
+        torch.zeros(64, device=device),
+        num_speculative_steps=num_steps,
+        temperature=temperature,
+        num_trials=4,
+    )
+    if temperature == 0:
+        inputs["draft_sampled"].zero_()
+    # Reject the second request's first draft, before a possible boundary cap.
+    row = num_steps + 1
+    rejected = int(inputs["draft_sampled"][row + 1])
+    inputs["target_logits"][row].fill_(float("-inf"))
+    inputs["target_logits"][row, (rejected + 1) % 64] = 0
+    kwargs = dict(
+        num_speculative_steps=num_steps, use_block_verification=use_block_verification
+    )
+    sampled_full, counts_full = _rejection_sample(
+        **inputs,
+        **kwargs,
+    )
+    limits = torch.tensor(
+        [1, min(2, num_steps + 1), num_steps + 1, num_steps + 1],
+        dtype=torch.int32,
+        device=device,
+    )
+    sampled_limited, counts_limited = _rejection_sample(
+        **inputs,
+        **kwargs,
+        acceptance_limits=limits,
+    )
+
+    assert counts_full.tolist() == [num_steps + 1, 1, num_steps + 1, num_steps + 1]
+    torch.testing.assert_close(counts_limited, torch.minimum(counts_full, limits))
+    valid = torch.arange(num_steps + 1, device=device) < counts_limited[:, None]
+    assert torch.equal(sampled_limited[valid], sampled_full[valid])
+
+
 @pytest.mark.parametrize(
     "num_speculative_steps,temperature,unconditional_rates",
     [
