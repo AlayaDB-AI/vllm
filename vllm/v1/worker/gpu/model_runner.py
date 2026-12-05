@@ -1792,12 +1792,23 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             # Rejection sampling for spec decoding.
             assert self.rejection_sampler is not None
             assert self.speculator is not None
-            sampler_output = self.rejection_sampler(
-                logits,
-                input_batch,
-                # Draft logits are needed for probabilistic rejection sampling.
-                self.speculator.draft_logits,
+            acceptance_limits = self.model_state.get_spec_decode_acceptance_limits(
+                input_batch.idx_mapping
             )
+            if acceptance_limits is not None:
+                sampler_output = self.rejection_sampler(
+                    logits,
+                    input_batch,
+                    # Draft logits are needed for probabilistic rejection sampling.
+                    self.speculator.draft_logits,
+                    acceptance_limits=acceptance_limits,
+                )
+            else:
+                sampler_output = self.rejection_sampler(
+                    logits,
+                    input_batch,
+                    self.speculator.draft_logits,
+                )
 
         if shard_metadata is not None:
             # Gather the sharded sampler outputs from the TP ranks into a single
@@ -2427,8 +2438,24 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         if self.speculator is not None:
             assert self.sampler is not None
             if isinstance(self.speculator, DraftModelSpeculator):
+                acceptance_limits = None
+                if self.speculator.acceptance_estimator is not None:
+                    acceptance_limits = (
+                        self.model_state.get_spec_decode_acceptance_limits(
+                            input_batch.idx_mapping
+                        )
+                    )
+                prepare_kwargs = (
+                    {}
+                    if acceptance_limits is None
+                    else {"acceptance_limits": acceptance_limits}
+                )
                 self.speculator.prepare_propose(
-                    input_batch, num_sampled, num_rejected, self.sampler
+                    input_batch,
+                    num_sampled,
+                    num_rejected,
+                    self.sampler,
+                    **prepare_kwargs,
                 )
             spec_hidden_states = get_drafter_hidden_states(
                 self.model, draft_hidden_states

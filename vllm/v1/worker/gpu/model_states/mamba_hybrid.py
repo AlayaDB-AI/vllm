@@ -40,11 +40,28 @@ from vllm.v1.worker.replayssm_utils import initialize_replayssm_ring_trackers
 from vllm.v1.worker.utils import AttentionGroup
 
 
+def compute_deferred_gdn_acceptance_limits(
+    seq_lens: torch.Tensor,
+    query_lens: torch.Tensor,
+    block_size: int,
+    decode_mask: torch.Tensor,
+    default_limit: int,
+) -> torch.Tensor:
+    """Cap accepted speculative output before a deferred GDN block boundary."""
+    start = seq_lens - query_lens
+    boundary_limit = block_size - torch.remainder(start + 1, block_size)
+    default = torch.full_like(boundary_limit, default_limit)
+    boundary_limit = torch.minimum(boundary_limit, default)
+    return torch.where(decode_mask, boundary_limit, default)
+
+
 @dataclass
 class MambaHybridAttnMetadata(ModelSpecificAttnMetadata):
     is_prefilling: torch.Tensor
     num_accepted_tokens: torch.Tensor | None = None
     num_decode_draft_tokens_cpu: torch.Tensor | None = None
+    deferred_num_accepted_tokens: torch.Tensor | None = None
+    deferred_gdn_layer_names: frozenset[str] = frozenset()
 
     def get_extra_common_attn_kwargs(
         self, kv_cache_group_id: int, num_reqs: int
@@ -64,10 +81,17 @@ class MambaHybridAttnMetadata(ModelSpecificAttnMetadata):
             ),
         ):
             return {}
+        accepted = self.num_accepted_tokens
+        if (
+            isinstance(attn_metadata_builder, GDNAttentionMetadataBuilder)
+            and self.deferred_num_accepted_tokens is not None
+            and self.deferred_gdn_layer_names.intersection(
+                attn_metadata_builder.layer_names
+            )
+        ):
+            accepted = self.deferred_num_accepted_tokens
         return {
-            "num_accepted_tokens": None
-            if self.num_accepted_tokens is None
-            else self.num_accepted_tokens[:num_reqs],
+            "num_accepted_tokens": None if accepted is None else accepted[:num_reqs],
             "num_decode_draft_tokens_cpu": None
             if self.num_decode_draft_tokens_cpu is None
             else self.num_decode_draft_tokens_cpu[:num_reqs],
@@ -86,6 +110,39 @@ class MambaHybridModelState(DefaultModelState):
     ) -> None:
         super().__init__(vllm_config, model, encoder_cache, device)
         self.cache_config = vllm_config.cache_config
+        forward_context = vllm_config.compilation_config.static_forward_context
+        self._deferred_gdn_layer_names = frozenset(
+            name
+            for name, layer in forward_context.items()
+            if getattr(layer, "defer_gdn_spec_state", False)
+        )
+        self._deferred_gdn_prefix = bool(
+            self.cache_config.enable_prefix_caching and self._deferred_gdn_layer_names
+        )
+        if (
+            self.cache_config.enable_prefix_caching
+            and vllm_config.parallel_config.pipeline_parallel_size > 1
+        ):
+            from vllm.distributed import get_pp_group
+
+            # Sampling runs on the final stage, which can have no GDN layers.
+            enabled = torch.tensor(int(self._deferred_gdn_prefix))
+            torch.distributed.all_reduce(
+                enabled,
+                op=torch.distributed.ReduceOp.MAX,
+                group=get_pp_group().cpu_group,
+            )
+            self._deferred_gdn_prefix = bool(enabled.item())
+        self._gdn_acceptance_limits_gpu = (
+            torch.full(
+                (self.max_num_reqs,),
+                vllm_config.num_speculative_tokens + 1,
+                dtype=torch.int32,
+                device=device,
+            )
+            if self._deferred_gdn_prefix and vllm_config.num_speculative_tokens > 0
+            else None
+        )
         self.num_accepted_tokens_gpu = torch.ones(
             self.max_num_reqs, dtype=torch.int32, device=self.device
         )
@@ -98,6 +155,11 @@ class MambaHybridModelState(DefaultModelState):
         self._mamba_num_accepted_tokens_batch = (
             torch.ones(self.max_num_reqs, dtype=torch.int32, device=self.device)
             if self.prefix_caching and vllm_config.num_speculative_tokens > 0
+            else None
+        )
+        self._deferred_accepted_batch = (
+            torch.ones(self.max_num_reqs, dtype=torch.int32, device=device)
+            if self.prefix_caching and self._deferred_gdn_layer_names
             else None
         )
         self._use_replayssm_trackers = vllm_config.use_replayssm_trackers
@@ -126,6 +188,9 @@ class MambaHybridModelState(DefaultModelState):
         super().add_request(req_index, new_req_data)
         # Must reset the speculative acceptance count in this idx which could be stale.
         self.num_accepted_tokens_gpu[req_index].fill_(1)
+        ctx = getattr(self, "_mamba_ctx", None)
+        if ctx is not None and ctx.has_deferred_gdn:
+            ctx.num_accepted_tokens_snapshot[req_index].fill_(1)
         if self.prefix_caching:
             # Seed the running state block from the resumed/prefilled position.
             # The column is in mamba blocks. cache_config.block_size is the
@@ -276,6 +341,7 @@ class MambaHybridModelState(DefaultModelState):
         # compute them during actual (non-capture) forward execution.
         num_accepted_tokens = None
         num_decode_draft_tokens_cpu = None
+        deferred_num_accepted_tokens = None
         if not for_capture and self.vllm_config.num_speculative_tokens > 0:
             accepted_batch = self._mamba_num_accepted_tokens_batch
             if accepted_batch is None:
@@ -286,6 +352,16 @@ class MambaHybridModelState(DefaultModelState):
             num_accepted_tokens[: input_batch.num_reqs] = self.num_accepted_tokens_gpu[
                 input_batch.idx_mapping
             ]
+            deferred_batch = getattr(self, "_deferred_accepted_batch", None)
+            if deferred_batch is not None:
+                assert self._mamba_ctx is not None
+                deferred_num_accepted_tokens = deferred_batch[:num_reqs]
+                deferred_num_accepted_tokens.fill_(1)
+                deferred_num_accepted_tokens[: input_batch.num_reqs] = (
+                    self._mamba_ctx.num_accepted_tokens_snapshot[
+                        input_batch.idx_mapping
+                    ]
+                )
 
             # GDN uses >= 0 to select spec-decode rows, so non-decode rows
             # need the -1 sentinel. Decode rows without drafts stay spec rows:
@@ -309,6 +385,38 @@ class MambaHybridModelState(DefaultModelState):
                 is_decode, num_draft_tokens_per_req, -1
             )
             num_decode_draft_tokens_cpu = torch.from_numpy(num_decode_draft_tokens_np)
+
+        gdn_acceptance_limits_gpu = getattr(self, "_gdn_acceptance_limits_gpu", None)
+        if gdn_acceptance_limits_gpu is not None:
+            # Keep the limit in request-state order so it remains valid when
+            # tensor-parallel sampling shards or reorders the batch.
+            limits = torch.full(
+                (num_reqs,),
+                self.vllm_config.num_speculative_tokens + 1,
+                dtype=torch.int32,
+                device=self.device,
+            )
+            if not for_capture:
+                query_lens = (
+                    input_batch.query_start_loc[1 : num_reqs + 1]
+                    - input_batch.query_start_loc[:num_reqs]
+                )
+                block = self.cache_config.mamba_block_size
+                assert block is not None
+                decode_mask = async_tensor_h2d(
+                    torch.from_numpy(num_decode_draft_tokens_np >= 0),
+                    device=self.device,
+                )
+                limits = compute_deferred_gdn_acceptance_limits(
+                    input_batch.seq_lens[:num_reqs],
+                    query_lens,
+                    block,
+                    decode_mask,
+                    self.vllm_config.num_speculative_tokens + 1,
+                )
+            gdn_acceptance_limits_gpu[input_batch.idx_mapping] = limits[
+                : input_batch.num_reqs
+            ]
 
         if self.prefix_caching:
             ctx = self._mamba_ctx
@@ -339,6 +447,10 @@ class MambaHybridModelState(DefaultModelState):
             is_prefilling=is_prefilling,
             num_accepted_tokens=num_accepted_tokens,
             num_decode_draft_tokens_cpu=num_decode_draft_tokens_cpu,
+            deferred_num_accepted_tokens=deferred_num_accepted_tokens,
+            deferred_gdn_layer_names=getattr(
+                self, "_deferred_gdn_layer_names", frozenset()
+            ),
         )
         attn_metadata = build_attn_metadata(
             attn_groups=attn_groups,
@@ -383,6 +495,14 @@ class MambaHybridModelState(DefaultModelState):
                 attn_metadata, attn_groups, for_capture=for_capture
             )
         return attn_metadata
+
+    def get_spec_decode_acceptance_limits(
+        self, idx_mapping: torch.Tensor
+    ) -> torch.Tensor | None:
+        gdn_acceptance_limits_gpu = getattr(self, "_gdn_acceptance_limits_gpu", None)
+        if gdn_acceptance_limits_gpu is None:
+            return None
+        return gdn_acceptance_limits_gpu.index_select(0, idx_mapping)
 
     def postprocess_state(
         self,

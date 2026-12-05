@@ -184,6 +184,18 @@ class ModelState(ABC):
     ) -> None:
         return None
 
+    def get_spec_decode_acceptance_limits(
+        self, idx_mapping: torch.Tensor
+    ) -> torch.Tensor | None:
+        """Return per-request speculative output limits for this step.
+
+        The returned tensor is indexed in the same batch order as `idx_mapping`
+        and is consumed by the rejection sampler before it builds logprobs and
+        sampling masks. Model states without a boundary-aware speculative path
+        return `None`.
+        """
+        return None
+
     @abstractmethod
     def prepare_inputs_embeds(
         self,

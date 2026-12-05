@@ -272,6 +272,7 @@ class RejectionSampler:
         expanded_idx_mapping: torch.Tensor,
         expanded_local_pos: torch.Tensor,
         seq_lens_upper_bound_np: np.ndarray,
+        acceptance_limits: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         processed_logits = self.sampler.apply_sampling_params(
             logits,
@@ -304,6 +305,7 @@ class RejectionSampler:
             skip_masked_vocab_blocks=bool(
                 np.any(self.sampler.may_mask_logits[idx_mapping_np])
             ),
+            acceptance_limits=acceptance_limits,
             **self._watermarking_kwargs(
                 draft_sampled, expanded_idx_mapping, expanded_local_pos
             ),
@@ -312,6 +314,8 @@ class RejectionSampler:
             self.sampler.trace_replay_state.apply_trace_to_verified(
                 sampled, num_sampled, draft_sampled, cu_num_logits, idx_mapping
             )
+            if acceptance_limits is not None:
+                torch.minimum(num_sampled, acceptance_limits, out=num_sampled)
         return processed_logits, sampled, num_sampled
 
     def _verify_in_chunks(
@@ -323,6 +327,7 @@ class RejectionSampler:
         pos: torch.Tensor,
         max_chunk_logits: int,
         logprobs_dims: tuple[int, int] | None,
+        acceptance_limits: torch.Tensor | None = None,
     ) -> tuple[
         torch.Tensor,
         torch.Tensor,
@@ -372,6 +377,7 @@ class RejectionSampler:
                 input_batch.expanded_idx_mapping[lo:hi],
                 input_batch.expanded_local_pos[lo:hi],
                 input_batch.seq_lens_cpu_upper_bound.numpy()[start:end],
+                None if acceptance_limits is None else acceptance_limits[start:end],
             )
             chunk_logprobs = self._get_logprobs_tensors(
                 sampled,
@@ -434,6 +440,7 @@ class RejectionSampler:
         logits: torch.Tensor,
         input_batch: InputBatch,
         draft_logits: DraftLogitsCache | None = None,
+        acceptance_limits: torch.Tensor | None = None,
     ) -> SamplerOutput:
         # NOTE(woosuk): We intentionally compute num_nans before sampling to make clear
         # that num_nans is computed before applying penalties and temperature.
@@ -463,6 +470,7 @@ class RejectionSampler:
             pos,
             chunk_logit_limit,
             logprobs_dims,
+            acceptance_limits,
         )
 
         num_sampled, num_rejected = get_num_sampled_and_rejected(

@@ -703,10 +703,20 @@ class DraftModelSpeculator(BaseSpeculator):
         num_sampled: torch.Tensor,
         num_rejected: torch.Tensor,
         sampler: "Sampler",
+        acceptance_limits: torch.Tensor | None = None,
     ) -> None:
         """Per-step work between verifying the last drafts and the next
         `propose`."""
-        self.observe_verification(input_batch.idx_mapping, num_sampled, num_rejected)
+        estimator_rejected = num_rejected
+        if acceptance_limits is not None and self.acceptance_estimator is not None:
+            # Treat the boundary as a censored observation. Discarded drafts
+            # must not teach the estimator that the target rejected them.
+            estimator_rejected = torch.where(
+                num_sampled >= acceptance_limits, 0, num_rejected
+            )
+        self.observe_verification(
+            input_batch.idx_mapping, num_sampled, estimator_rejected
+        )
         if isinstance(sampler, GPUWatermarkSampler):
             self.prepare_watermarking(sampler, input_batch.idx_mapping)
         if self.draft_logits is not None:

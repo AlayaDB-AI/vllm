@@ -198,6 +198,7 @@ def _copy_mamba_state_block(
     state_elem_sizes_ptr,
     state_inner_sizes_ptr,
     state_conv_widths_ptr,
+    state_deferred_gdn_ptr,
     state_group_indices_ptr,
     # DS conv row metadata. Zero keeps the single-region copy path.
     state_dim_row_count_ptr,
@@ -345,7 +346,9 @@ def _copy_mamba_state_block(
     # Temporal state: copy state[bt[src_col + token_bias]] -> state[bt[dst_col]]
     # Body u64 range is partitioned across TEMPORAL_TILES CTAs to keep the
     # SMs filled at small batch.
-    actual_src_block_id = tl.load(block_table_base + src_col + token_bias).to(tl.int64)
+    deferred_temporal = tl.load(state_deferred_gdn_ptr + state_idx)
+    actual_src_col = tl.where(deferred_temporal, src_col, src_col + token_bias)
+    actual_src_block_id = tl.load(block_table_base + actual_src_col).to(tl.int64)
     src_addr = state_base_addr + actual_src_block_id * state_block_stride
     # Use natural block data size (inner_size * elem_size), NOT
     # state_block_stride which is the page stride and can exceed the
@@ -381,6 +384,7 @@ def postprocess_mamba_fused_kernel(
     state_elem_sizes_ptr,  # element size for each state
     state_inner_sizes_ptr,  # number of elements in inner dimensions
     state_conv_widths_ptr,  # conv width for conv states (0 for temporal)
+    state_deferred_gdn_ptr,  # bool: deferred GDN conv or temporal state
     state_group_indices_ptr,  # maps state_idx to group index in block table
     # DS conv row metadata. Zero keeps the single-region copy path.
     state_dim_row_count_ptr,  # int32: per-block dim row count for DS conv
@@ -497,6 +501,7 @@ def postprocess_mamba_fused_kernel(
         state_elem_sizes_ptr,
         state_inner_sizes_ptr,
         state_conv_widths_ptr,
+        state_deferred_gdn_ptr,
         state_group_indices_ptr,
         state_dim_row_count_ptr,
         state_dim_row_stride_ptr,
@@ -556,7 +561,11 @@ def preprocess_mamba_align_fused_kernel(
     new_state_idx = (computed_after + MAMBA_BLOCK_SIZE - 1) // MAMBA_BLOCK_SIZE - 1
     tl.store(state_idx_ptr + req_indices, new_state_idx, mask=mask)
     should_reset = (state_idx >= 0) & (state_idx != new_state_idx)
-    tl.store(num_accepted_tokens_ptr + req_indices, 1, mask=mask & should_reset)
+    tl.store(
+        num_accepted_tokens_ptr + req_indices,
+        1,
+        mask=mask & should_reset,
+    )
 
 
 @triton.jit(do_not_specialize=["num_reqs"])
@@ -574,6 +583,7 @@ def precopy_mamba_align_fused_kernel(
     state_elem_sizes_ptr,
     state_inner_sizes_ptr,
     state_conv_widths_ptr,
+    state_deferred_gdn_ptr,
     state_group_indices_ptr,
     state_dim_row_count_ptr,
     state_dim_row_stride_ptr,
@@ -583,6 +593,7 @@ def precopy_mamba_align_fused_kernel(
     CONV_STATE_DIM_FIRST: tl.constexpr,
     HAS_IDX_MAPPING: tl.constexpr = True,
     ZERO_TEMPORAL_TOKEN_BIAS: tl.constexpr = False,
+    DEFERRED_COPY_PHASE: tl.constexpr = 0,
     # TEMPORAL_TILES: see postprocess_mamba_fused_kernel. Default 1 preserves
     # the 2D-grid contract; > 1 requires a 3D grid.
     TEMPORAL_TILES: tl.constexpr = 1,
@@ -621,6 +632,21 @@ def precopy_mamba_align_fused_kernel(
         return
 
     token_bias = tl.load(token_bias_ptr + req_idx)
+    deferred = tl.load(state_deferred_gdn_ptr + state_idx)
+    conv_width = tl.load(state_conv_widths_ptr + state_idx)
+    if DEFERRED_COPY_PHASE == 1 and (not deferred or conv_width > 0):
+        return
+    if deferred:
+        # Keep the original conv window and replay count. Move the live state
+        # and its stash in two ordered launches: protect the overlapping source
+        # before the other destination can overwrite it.
+        token_bias = 0
+        if conv_width == 0:
+            slot = tl.where(
+                dst_col > src_col, 1 - DEFERRED_COPY_PHASE, DEFERRED_COPY_PHASE
+            )
+            src_col += slot
+            dst_col += slot
     if ZERO_TEMPORAL_TOKEN_BIAS:
         conv_width = tl.load(state_conv_widths_ptr + state_idx)
         token_bias = tl.where(conv_width > 0, token_bias, 0)
@@ -637,6 +663,7 @@ def precopy_mamba_align_fused_kernel(
         state_elem_sizes_ptr,
         state_inner_sizes_ptr,
         state_conv_widths_ptr,
+        state_deferred_gdn_ptr,
         state_group_indices_ptr,
         state_dim_row_count_ptr,
         state_dim_row_stride_ptr,
@@ -758,6 +785,7 @@ class MambaSpecDecodeGPUContext:
     # DS conv row metadata. Zero keeps the single-region copy path.
     state_dim_row_count: torch.Tensor  # int32: per-block dim row count
     state_dim_row_stride: torch.Tensor  # int64: bytes between rows
+    state_deferred_gdn: torch.Tensor  # bool: deferred GDN state rows
 
     # Configuration
     block_size: int
@@ -785,6 +813,7 @@ class MambaSpecDecodeGPUContext:
     # Persistent all-layer ReplaySSM descriptors, populated with the cache
     # addresses on first real forward. None without ReplaySSM trackers.
     replayssm: ReplaySSMModelContext | None = None
+    has_deferred_gdn: bool = False
 
     @classmethod
     def create(
@@ -841,6 +870,9 @@ class MambaSpecDecodeGPUContext:
             ),
             state_dim_row_stride=torch.zeros(
                 total_states, dtype=torch.int64, device=device
+            ),
+            state_deferred_gdn=torch.zeros(
+                total_states, dtype=torch.bool, device=device
             ),
             block_size=block_size,
             num_states=total_states,
@@ -951,6 +983,10 @@ class MambaSpecDecodeGPUContext:
                     mamba_spec, attention, mamba_state_copy_funcs
                 )
                 kv_caches: list[torch.Tensor] = attention.kv_cache
+                is_deferred_gdn = bool(
+                    getattr(attention, "defer_gdn_spec_state", False)
+                )
+                self.has_deferred_gdn |= is_deferred_gdn
                 uses_replayssm_trackers = (
                     isinstance(attention, MambaBase)
                     and attention.use_replayssm_trackers
@@ -986,6 +1022,7 @@ class MambaSpecDecodeGPUContext:
 
                     # Element size
                     self.state_elem_sizes[idx] = state.element_size()
+                    self.state_deferred_gdn[idx] = is_deferred_gdn
 
                     assert (
                         copy_func is get_conv_copy_spec
@@ -1162,6 +1199,7 @@ class MambaSpecDecodeGPUContext:
             self.state_elem_sizes,
             self.state_inner_sizes,
             self.state_conv_widths,
+            self.state_deferred_gdn,
             self.state_group_indices,
             self.state_dim_row_count,
             self.state_dim_row_stride,
@@ -1173,6 +1211,30 @@ class MambaSpecDecodeGPUContext:
             ZERO_TEMPORAL_TOKEN_BIAS=self.replayssm is not None,
             TEMPORAL_TILES=_TEMPORAL_TILES,
         )
+        if self.has_deferred_gdn:
+            precopy_mamba_align_fused_kernel[grid](
+                state_idx_gpu,
+                src_col_gpu,
+                token_bias_gpu,
+                self.block_table_ptrs,
+                self.block_table_stride_req,
+                self.state_base_addrs,
+                self.state_block_strides,
+                self.state_elem_sizes,
+                self.state_inner_sizes,
+                self.state_conv_widths,
+                self.state_deferred_gdn,
+                self.state_group_indices,
+                self.state_dim_row_count,
+                self.state_dim_row_stride,
+                idx_mapping,
+                num_reqs,
+                COPY_BLOCK_SIZE=1024,
+                CONV_STATE_DIM_FIRST=is_conv_state_dim_first(),
+                HAS_IDX_MAPPING=idx_mapping is not None,
+                DEFERRED_COPY_PHASE=1,
+                TEMPORAL_TILES=_TEMPORAL_TILES,
+            )
 
     def run_fused_postprocess_align(
         self,
@@ -1215,6 +1277,7 @@ class MambaSpecDecodeGPUContext:
             self.state_elem_sizes,
             self.state_inner_sizes,
             self.state_conv_widths,
+            self.state_deferred_gdn,
             self.state_group_indices,
             self.state_dim_row_count,
             self.state_dim_row_stride,

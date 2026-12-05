@@ -975,16 +975,16 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         # state per step instead of one per draft token, deferring the rest to
         # the next step. They share the record layout, so a request can move
         # between the fused op and the Triton path from step to step. This
-        # needs an FP32 state, for exactness, no prefix caching, which reads
-        # the per-token states, and room in one state slot for the draft
-        # records. On ROCm the fused op is a Triton port without deferral.
+        # needs an FP32 state, for exactness, and room in one state slot for
+        # the draft records. Prefix-cache boundary alignment keeps the
+        # deferred layout valid when the canonical state is published.
+        # On ROCm the fused op is a Triton port without deferral.
         self.defer_gdn_spec_state = (
             (
                 self.gdn_decode_kernel == "triton"
                 or (self.gdn_decode_kernel == "cuda" and not current_platform.is_rocm())
             )
             and self.num_spec > 0
-            and not self.cache_config.enable_prefix_caching
             and self.get_state_dtype()[1] == torch.float32
             and deferred_spec_state_fits(
                 self.num_spec, self.head_k_dim, self.head_v_dim

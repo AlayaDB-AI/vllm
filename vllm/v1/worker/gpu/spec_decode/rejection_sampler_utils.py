@@ -1158,6 +1158,7 @@ def rejection_sample(
     fly_entropy_threshold: float = 0.3,
     fly_entropy_top_k: int = 3,
     skip_masked_vocab_blocks: bool = False,
+    acceptance_limits: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     assert target_logits.ndim == 2 and target_logits.stride(-1) == 1
     draft_logits = None
@@ -1170,6 +1171,10 @@ def rejection_sample(
     )
     num_reqs = cu_num_logits.shape[0] - 1
     num_logits, vocab_size = target_logits.shape
+    if acceptance_limits is not None:
+        assert acceptance_limits.shape == (num_reqs,)
+        assert acceptance_limits.device == target_logits.device
+        assert acceptance_limits.dtype == torch.int32
 
     watermark = contexts is not None
     assert watermark == (watermarking is not None) == (watermark_key is not None), (
@@ -1465,4 +1470,6 @@ def rejection_sample(
         # observe the increment before loading the original resampling index.
         num_warps=1,
     )
+    if acceptance_limits is not None:
+        torch.minimum(num_sampled, acceptance_limits, out=num_sampled)
     return sampled, num_sampled
