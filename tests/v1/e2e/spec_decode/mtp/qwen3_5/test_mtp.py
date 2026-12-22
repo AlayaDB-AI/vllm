@@ -120,7 +120,12 @@ class DeferredGDNProbe:
                 assert budget is not None
                 scheduled, _, admitted = budget
                 self.adaptive_steps += 1
-                self.adaptive_trimmed_steps += admitted < sum(scheduled.values())
+                scheduled_total = (
+                    sum(scheduled.values())
+                    if hasattr(scheduled, "values")
+                    else int(scheduled.sum())
+                )
+                self.adaptive_trimmed_steps += admitted < scheduled_total
                 self.adaptive_budgets.add(admitted)
                 return result
 
