@@ -1505,4 +1505,6 @@ def rejection_sample(
         # observe the increment before loading the original resampling index.
         num_warps=1,
     )
+    if acceptance_limits is not None:
+        torch.minimum(num_sampled, acceptance_limits, out=num_sampled)
     return sampled, num_sampled
