@@ -97,9 +97,7 @@ class MambaHybridAttnMetadata(ModelSpecificAttnMetadata):
         ):
             accepted = self.deferred_num_accepted_tokens
         return {
-            "num_accepted_tokens": None
-            if accepted is None
-            else accepted[:num_reqs],
+            "num_accepted_tokens": None if accepted is None else accepted[:num_reqs],
             "num_decode_draft_tokens_cpu": None
             if self.num_decode_draft_tokens_cpu is None
             else self.num_decode_draft_tokens_cpu[:num_reqs],
